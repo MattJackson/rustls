@@ -886,6 +886,8 @@ impl State<ServerConnectionData> for ExpectFinished {
         let vh = self.transcript.current_hash();
         let expect_verify_data = self.secrets.client_verify_data(&vh);
 
+        crate::check::finished_length(cx.common, expect_verify_data.len(), finished.bytes())?;
+
         let _fin_verified =
             match ConstantTimeEq::ct_eq(&expect_verify_data[..], finished.bytes()).into() {
                 true => verify::FinishedMessageVerified::assertion(),

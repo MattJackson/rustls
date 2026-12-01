@@ -315,6 +315,9 @@ pub enum PeerMisbehaved {
     UnsolicitedServerHelloExtension,
     WrongGroupForKeyShare,
     UnsolicitedEchExtension,
+    /// A TLS 1.2 ClientHello carried TLS_FALLBACK_SCSV to a server that would have negotiated a
+    /// higher version (RFC 7507).
+    InappropriateFallback,
 }
 
 impl From<PeerMisbehaved> for Error {

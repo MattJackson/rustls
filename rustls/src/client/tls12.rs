@@ -1262,6 +1262,7 @@ impl State<ClientConnectionData> for ExpectFinished {
         // Work out what verify_data we expect.
         let vh = st.transcript.current_hash();
         let expect_verify_data = st.secrets.server_verify_data(&vh);
+        crate::check::finished_length(cx.common, expect_verify_data.len(), finished.bytes())?;
 
         // Constant-time verification of this is relatively unimportant: they only
         // get one chance.  But it can't hurt.

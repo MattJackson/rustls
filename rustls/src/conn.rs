@@ -1209,9 +1209,10 @@ impl<Data> ConnectionCore<Data> {
                     // failed decryption during trial decryption is not allowed to be
                     // interleaved with partial handshake data.
                     Ok(None) if !self.hs_deframer.is_aligned() => {
-                        return Err(
+                        return Err(self.handle_deframe_error(
                             PeerMisbehaved::RejectedEarlyDataInterleavedWithHandshakeMessage.into(),
-                        );
+                            state,
+                        ));
                     }
 
                     // failed decryption during trial decryption.
@@ -1239,7 +1240,10 @@ impl<Data> ConnectionCore<Data> {
                 // types.  That is, if a handshake message is split over two or more
                 // records, there MUST NOT be any other records between them."
                 // https://www.rfc-editor.org/rfc/rfc8446#section-5.1
-                return Err(PeerMisbehaved::MessageInterleavedWithHandshakeMessage.into());
+                return Err(self.handle_deframe_error(
+                    PeerMisbehaved::MessageInterleavedWithHandshakeMessage.into(),
+                    state,
+                ));
             }
 
             match message.payload.len() {
@@ -1247,7 +1251,10 @@ impl<Data> ConnectionCore<Data> {
                     if self.seen_consecutive_empty_fragments
                         == ALLOWED_CONSECUTIVE_EMPTY_FRAGMENTS_MAX
                     {
-                        return Err(PeerMisbehaved::TooManyEmptyFragments.into());
+                        return Err(self.handle_deframe_error(
+                            PeerMisbehaved::TooManyEmptyFragments.into(),
+                            state,
+                        ));
                     }
                     self.seen_consecutive_empty_fragments += 1;
                 }
@@ -1315,6 +1322,25 @@ impl<Data> ConnectionCore<Data> {
             Error::PeerMisbehaved(PeerMisbehaved::IllegalMiddleboxChangeCipherSpec) => self
                 .common_state
                 .send_fatal_alert(AlertDescription::UnexpectedMessage, error),
+            // A record that breaks the record layer's own rules is answered, never dropped silently:
+            // "If a receiving implementation does not find a non-zero byte in the cleartext, it MUST
+            // terminate the connection with an unexpected_message alert" (RFC 8446 section 5.4), and a
+            // record of another type between the fragments of one handshake message, or a run of empty
+            // fragments, is a message out of place (RFC 8446 section 5.1, RFC 5246 section 6.2.1).
+            Error::PeerMisbehaved(
+                PeerMisbehaved::IllegalTlsInnerPlaintext
+                | PeerMisbehaved::MessageInterleavedWithHandshakeMessage
+                | PeerMisbehaved::RejectedEarlyDataInterleavedWithHandshakeMessage
+                | PeerMisbehaved::TooManyEmptyFragments,
+            ) => {
+                if self.common_state.is_quic() {
+                    self.common_state.quic.alert = Some(AlertDescription::UnexpectedMessage);
+                    error
+                } else {
+                    self.common_state
+                        .send_fatal_alert(AlertDescription::UnexpectedMessage, error)
+                }
+            }
 
             error => error,
         }
