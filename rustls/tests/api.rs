@@ -7156,6 +7156,113 @@ fn client_hello_acceptor_rejects_record_containing_subsequent_messages() {
 }
 
 #[test]
+fn server_answers_a_record_inside_a_split_handshake_message_with_unexpected_message() {
+    // RFC 8446 section 5.1: no record of another type may come between the fragments of one handshake
+    // message. The connection ends with a fatal unexpected_message alert, never silently.
+    let provider = provider::default_provider();
+    let (_, mut server) = make_pair(KeyType::Rsa2048, &provider);
+    let hello = encoding::basic_client_hello(vec![]);
+    let (first, rest) = hello.split_at(8);
+    let mut wire = encoding::message_framing(
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        first.to_vec(),
+    );
+    wire.extend(encoding::message_framing(
+        ContentType::ApplicationData,
+        ProtocolVersion::TLSv1_2,
+        vec![0],
+    ));
+    wire.extend(encoding::message_framing(
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        rest.to_vec(),
+    ));
+    server
+        .read_tls(&mut wire.as_slice())
+        .unwrap();
+    assert_eq!(
+        server
+            .process_new_packets()
+            .unwrap_err(),
+        PeerMisbehaved::MessageInterleavedWithHandshakeMessage.into()
+    );
+    let mut alert = Vec::new();
+    server.write_tls(&mut alert).unwrap();
+    assert_eq!(
+        alert,
+        build_alert(AlertLevel::Fatal, AlertDescription::UnexpectedMessage, &[])
+    );
+}
+
+#[cfg(feature = "tls12")]
+fn tls12_client_hello(fallback: bool) -> Vec<u8> {
+    let mut suites = vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256];
+    if fallback {
+        suites.push(CipherSuite::from(0x5600)); // TLS_FALLBACK_SCSV (RFC 7507)
+    }
+    encoding::message_framing(
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        encoding::client_hello(
+            ProtocolVersion::TLSv1_2,
+            &[0u8; 32],
+            &[0],
+            suites,
+            vec![
+                encoding::Extension::new_kx_groups(),
+                encoding::Extension::new_sig_algs(),
+            ],
+        ),
+    )
+}
+
+#[cfg(feature = "tls12")]
+#[test]
+fn server_refuses_a_tls12_fallback_when_it_speaks_tls13() {
+    // RFC 7507 section 3: TLS_FALLBACK_SCSV in a ClientHello whose version is below the server's
+    // highest is answered with a fatal inappropriate_fallback alert.
+    let provider = provider::default_provider();
+    let (_, mut server) = make_pair(KeyType::Rsa2048, &provider);
+    server
+        .read_tls(&mut tls12_client_hello(true).as_slice())
+        .unwrap();
+    assert!(server.process_new_packets().is_err());
+    let mut alert = Vec::new();
+    server.write_tls(&mut alert).unwrap();
+    assert_eq!(
+        alert,
+        build_alert(
+            AlertLevel::Fatal,
+            AlertDescription::InappropriateFallback,
+            &[]
+        )
+    );
+}
+
+#[cfg(feature = "tls12")]
+#[test]
+fn server_takes_a_tls12_hello_without_fallback_scsv_or_when_tls12_is_its_highest() {
+    let provider = provider::default_provider();
+    let (_, mut server) = make_pair(KeyType::Rsa2048, &provider);
+    server
+        .read_tls(&mut tls12_client_hello(false).as_slice())
+        .unwrap();
+    server.process_new_packets().unwrap();
+    assert!(server.wants_write());
+
+    // A TLS 1.2-only server is at its highest version: the SCSV changes nothing.
+    let server_config =
+        make_server_config_with_versions(KeyType::Rsa2048, &[&rustls::version::TLS12], &provider);
+    let mut server = ServerConnection::new(Arc::new(server_config)).unwrap();
+    server
+        .read_tls(&mut tls12_client_hello(true).as_slice())
+        .unwrap();
+    server.process_new_packets().unwrap();
+    assert!(server.wants_write());
+}
+
+#[test]
 fn client_connection_rejects_record_containing_subsequent_messages() {
     let mut server_flight = encoding::server_hello(
         ProtocolVersion::TLSv1_2,
