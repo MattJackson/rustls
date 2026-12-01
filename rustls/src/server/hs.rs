@@ -403,6 +403,22 @@ impl ExpectClientHello {
             ProtocolVersion::TLSv1_2
         };
 
+        // RFC 7507 section 3: "If TLS_FALLBACK_SCSV appears in ClientHello.cipher_suites and the highest
+        // protocol version supported by the server is higher than the version indicated in
+        // ClientHello.client_version, the server MUST respond with a fatal inappropriate_fallback alert".
+        // A TLS 1.2 handshake at a server that speaks TLS 1.3 is exactly that downgrade.
+        if version == ProtocolVersion::TLSv1_2
+            && tls13_enabled
+            && client_hello
+                .cipher_suites
+                .contains(&CipherSuite::TLS_FALLBACK_SCSV)
+        {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::InappropriateFallback,
+                PeerMisbehaved::InappropriateFallback,
+            ));
+        }
+
         cx.common.negotiated_version = Some(version);
 
         // We communicate to the upper layer what kind of key they should choose

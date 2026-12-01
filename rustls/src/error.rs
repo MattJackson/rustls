@@ -320,6 +320,9 @@ pub enum PeerMisbehaved {
     /// The ClientHello after a HelloRetryRequest reordered, added or dropped extensions beyond
     /// what RFC 8446 section 4.1.2 allows.
     ExtensionsChangedOnRetry,
+    /// A TLS 1.2 ClientHello carried TLS_FALLBACK_SCSV to a server that would have negotiated a
+    /// higher version (RFC 7507).
+    InappropriateFallback,
 }
 
 impl From<PeerMisbehaved> for Error {

@@ -1435,6 +1435,12 @@ impl State<ServerConnectionData> for ExpectFinished {
             .key_schedule
             .sign_client_finish(&handshake_hash, cx.common);
 
+        crate::check::finished_length(
+            cx.common,
+            expect_verify_data.as_ref().len(),
+            finished.bytes(),
+        )?;
+
         let fin = match ConstantTimeEq::ct_eq(expect_verify_data.as_ref(), finished.bytes()).into()
         {
             true => verify::FinishedMessageVerified::assertion(),
