@@ -10862,3 +10862,19 @@ fn server_accepts_a_plaintext_record_of_exactly_2_14() {
     assert_eq!(result, Ok(()));
     assert_server_hello(&out);
 }
+
+#[test]
+fn server_answers_a_record_over_every_record_limit_with_record_overflow() {
+    // A record header whose length is over 2^14 + 2048 is over every record limit (RFC 5246
+    // 6.2.3, RFC 8446 5.1/5.2): record_overflow, not decode_error.
+    let hello = large_client_hello(0, 16);
+    let mut wire = vec![0x16, 0x03, 0x01, 0xff, 0xff];
+    wire.extend_from_slice(&hello);
+    wire.resize(5 + 0xffff, 0);
+    let (result, out) = feed_server(&wire);
+    assert_eq!(
+        result,
+        Err(Error::InvalidMessage(InvalidMessage::MessageTooLarge))
+    );
+    assert_fatal_alert(&out, AlertDescription::RecordOverflow);
+}
