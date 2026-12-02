@@ -170,6 +170,20 @@ mod client_hello {
                 ));
             }
 
+            // RFC 8446 4.2.8: every KeyShareEntry names a group from supported_groups; a server may
+            // check this and abort with illegal_parameter, which it does rather than retry.
+            if let Some(groups) = client_hello.named_groups.as_deref() {
+                if shares_ext
+                    .iter()
+                    .any(|share| !groups.contains(&share.group))
+                {
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::IllegalParameter,
+                        PeerMisbehaved::KeyShareForUnofferedGroup,
+                    ));
+                }
+            }
+
             if client_hello.has_certificate_compression_extension_with_duplicates() {
                 return Err(cx.common.send_fatal_alert(
                     AlertDescription::IllegalParameter,
@@ -194,6 +208,15 @@ mod client_hello {
                 .is_some();
 
             if let Some(prior) = &self.previous_hello {
+                // RFC 8446 section 4.1.2: the ClientHello after a HelloRetryRequest is the first one
+                // with only the listed changes; its extensions keep their order.
+                if prior.extension_order != hs::extension_order_digest(chm) {
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::IllegalParameter,
+                        PeerMisbehaved::ExtensionsChangedOnRetry,
+                    ));
+                }
+
                 // EarlyData extension is illegal in second ClientHello
                 if early_data_requested {
                     return Err({
@@ -258,6 +281,7 @@ mod client_hello {
                             .preshared_key_offer
                             .is_some(),
                         suite: self.suite.common.suite,
+                        extension_order: hs::extension_order_digest(chm),
                     }),
                     send_tickets: self.send_tickets,
                     extra_exts: self.extra_exts,
@@ -376,6 +400,19 @@ mod client_hello {
             }
 
             let full_handshake = resumedata.is_none();
+            // A full handshake signs a CertificateVerify: with no scheme usable for this key the
+            // handshake fails now, with handshake_failure, not after a ServerHello (RFC 8446 4.4.3).
+            if full_handshake
+                && server_key
+                    .get_key()
+                    .choose_scheme(&sigschemes_ext)
+                    .is_none()
+            {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::HandshakeFailure,
+                    PeerIncompatible::NoSignatureSchemesInCommon,
+                ));
+            }
             self.transcript.add_message(chm);
             let key_schedule = emit_server_hello(
                 &mut self.transcript,

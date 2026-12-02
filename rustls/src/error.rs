@@ -318,6 +318,13 @@ pub enum PeerMisbehaved {
     /// A TLS 1.2 ClientHello carried TLS_FALLBACK_SCSV to a server that would have negotiated a
     /// higher version (RFC 7507).
     InappropriateFallback,
+    /// A ClientHello.legacy_version of 0x0300 or less (RFC 8446 appendix D.5).
+    IllegalLegacyVersion,
+    /// A key share for a group the client did not list in supported_groups (RFC 8446 4.2.8).
+    KeyShareForUnofferedGroup,
+    /// The ClientHello after a HelloRetryRequest reordered, added or dropped extensions beyond
+    /// what RFC 8446 section 4.1.2 allows.
+    ExtensionsChangedOnRetry,
 }
 
 impl From<PeerMisbehaved> for Error {
