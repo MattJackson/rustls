@@ -68,6 +68,12 @@ impl<'a> Codec<'a> for CertificateDer<'a> {
 
     fn read(r: &mut Reader<'a>) -> Result<Self, InvalidMessage> {
         let len = codec::u24::read(r)?.0 as usize;
+        // `opaque ASN.1Cert<1..2^24-1>` (RFC 5246 section 7.4.2) and
+        // `opaque cert_data<1..2^24-1>` (RFC 8446 section 4.4.2): an empty
+        // certificate is out of range, so a decode_error, not a certificate.
+        if len == 0 {
+            return Err(InvalidMessage::IllegalEmptyValue);
+        }
         let mut sub = r.sub(len)?;
         let body = sub.rest();
         Ok(Self::from(body))
