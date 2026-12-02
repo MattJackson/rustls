@@ -10686,3 +10686,85 @@ fn client_still_refuses_an_empty_key_exchange_in_the_server_hello_with_decode_er
         build_alert(AlertLevel::Fatal, AlertDescription::DecodeError, &[])
     );
 }
+
+/// A TLS 1.3 ClientHello with PSS, secp256r1 and a key share, plus `extra` extensions.
+fn tls13_client_hello_with(extra: Vec<encoding::Extension>) -> Vec<u8> {
+    let mut extensions = vec![
+        encoding::Extension {
+            typ: ExtensionType::SignatureAlgorithms,
+            body: encoding::len_u16(
+                SignatureScheme::RSA_PSS_SHA256
+                    .to_array()
+                    .to_vec(),
+            ),
+        },
+        encoding::Extension::new_kx_groups(),
+        encoding::Extension::new_versions(),
+        encoding::Extension::new_dummy_key_share(),
+    ];
+    extensions.extend(extra);
+    encoding::message_framing(
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        encoding::client_hello(
+            ProtocolVersion::TLSv1_2,
+            &[0u8; 32],
+            &[0],
+            vec![CipherSuite::TLS13_AES_128_GCM_SHA256],
+            extensions,
+        ),
+    )
+}
+
+#[test]
+fn server_without_ech_ignores_ech_extensions_it_cannot_parse() {
+    // RFC 8446 4.2: "Implementations MUST ignore unrecognized extensions." A rustls server does
+    // not implement Encrypted Client Hello, so encrypted_client_hello (0xfe0d) and
+    // ech_outer_extensions (0xfd00) are unrecognized to it, whatever their bodies; ECH GREASE
+    // (draft-ietf-tls-esni section 6.2) relies on servers without ECH ignoring the extension.
+    // TLSfuzzer test-tls13-large-number-of-extensions ("empty unassigned extensions, ids in
+    // range from 61464 to 65535", "unassigned extensions with random payload, ids in range from
+    // 64536 to 65535") and test-tls13-shuffled-extentions (ids 61493 to 65278) got decode_error.
+    for body in [vec![], vec![0x07, 0x01, 0x02]] {
+        for typ in [
+            ExtensionType::EncryptedClientHello,
+            ExtensionType::EncryptedClientHelloOuterExtensions,
+        ] {
+            let provider = provider::default_provider();
+            let (_, mut server) = make_pair(KeyType::Rsa2048, &provider);
+            let hello = tls13_client_hello_with(vec![encoding::Extension {
+                typ,
+                body: body.clone(),
+            }]);
+            server
+                .read_tls(&mut hello.as_slice())
+                .unwrap();
+            assert_eq!(server.process_new_packets().err(), None, "{typ:?} {body:?}");
+            assert!(server.wants_write());
+        }
+    }
+}
+
+#[test]
+fn server_still_refuses_malformed_extensions_it_implements() {
+    // Control: an extension the server implements keeps its RFC syntax, decode_error otherwise
+    // (RFC 8446 6.2): RFC 9149 section 3 ticket_request is two bytes; RFC 8879 section 3
+    // compress_certificate lists 2..254 bytes; RFC 7627 section 5.1 extended_master_secret is
+    // empty; RFC 8422 section 5.1.2 ec_point_formats lists 1..255 bytes.
+    for (typ, body) in [
+        (ExtensionType::TicketRequest, vec![]),
+        (ExtensionType::CompressCertificate, vec![]),
+        (ExtensionType::ExtendedMasterSecret, vec![0x00]),
+        (ExtensionType::ECPointFormats, vec![]),
+    ] {
+        let out = server_refusal_of(tls13_client_hello_with(vec![encoding::Extension {
+            typ,
+            body,
+        }]));
+        assert_eq!(
+            out,
+            build_alert(AlertLevel::Fatal, AlertDescription::DecodeError, &[]),
+            "{typ:?}"
+        );
+    }
+}
