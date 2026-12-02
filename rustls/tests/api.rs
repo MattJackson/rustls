@@ -10768,3 +10768,140 @@ fn server_still_refuses_malformed_extensions_it_implements() {
         );
     }
 }
+
+/// A client key whose TLS 1.3 CertificateVerify names `label` (default: the scheme it really
+/// signs with) and, if `corrupt`, carries a signature with its last byte flipped.
+#[derive(Debug)]
+struct RelabelledSigningKey {
+    inner: Arc<dyn sign::SigningKey>,
+    label: Option<SignatureScheme>,
+    corrupt: bool,
+}
+
+impl sign::SigningKey for RelabelledSigningKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn sign::Signer>> {
+        let inner = self.inner.choose_scheme(offered)?;
+        Some(Box::new(RelabelledSigner {
+            label: self.label.unwrap_or(inner.scheme()),
+            inner,
+            corrupt: self.corrupt,
+        }))
+    }
+
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        self.inner.algorithm()
+    }
+}
+
+#[derive(Debug)]
+struct RelabelledSigner {
+    inner: Box<dyn sign::Signer>,
+    label: SignatureScheme,
+    corrupt: bool,
+}
+
+impl sign::Signer for RelabelledSigner {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut signature = self.inner.sign(message)?;
+        if self.corrupt {
+            *signature.last_mut().unwrap() ^= 0x01;
+        }
+        Ok(signature)
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        self.label
+    }
+}
+
+#[derive(Debug)]
+struct FixedClientCert(Arc<sign::CertifiedKey>);
+
+impl ResolvesClientCert for FixedClientCert {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<sign::CertifiedKey>> {
+        Some(self.0.clone())
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// A TLS 1.3 handshake with mandatory client auth in which the `kt` client's CertificateVerify is
+/// relabelled/corrupted as `RelabelledSigningKey` describes. Returns the alert the client gets.
+fn client_cert_verify_alert(
+    kt: KeyType,
+    label: Option<SignatureScheme>,
+    corrupt: bool,
+) -> AlertDescription {
+    let provider = provider::default_provider();
+    let key = RelabelledSigningKey {
+        inner: provider
+            .key_provider
+            .load_private_key(kt.get_client_key())
+            .unwrap(),
+        label,
+        corrupt,
+    };
+    let certified = Arc::new(sign::CertifiedKey::new(
+        kt.get_client_chain(),
+        Arc::new(key),
+    ));
+    let client_config = client_config_builder_with_versions(&[&rustls::version::TLS13], &provider)
+        .with_root_certificates(get_client_root_store(kt))
+        .with_client_cert_resolver(Arc::new(FixedClientCert(certified)));
+    let server_config = make_server_config_with_mandatory_client_auth(kt, &provider);
+    let (mut client, mut server) = make_pair_for_configs(client_config, server_config);
+
+    let Err(ErrorFromPeer::Server(_)) = do_handshake_until_error(&mut client, &mut server) else {
+        panic!("the server took the CertificateVerify");
+    };
+    transfer(&mut server, &mut client);
+    match client.process_new_packets() {
+        Err(Error::AlertReceived(alert)) => alert,
+        other => panic!("no alert: {other:?}"),
+    }
+}
+
+#[test]
+fn server_refuses_a_client_certificate_verify_scheme_that_does_not_fit_the_key() {
+    // RFC 8446 4.2.3: a TLS 1.3 ECDSA scheme names its curve and hash, and a scheme belongs to one
+    // key type; 4.4.3: the CertificateVerify algorithm must be one the CertificateRequest offered
+    // and fit the certificate. A label that does not match the client's key is a field
+    // inconsistent with the Certificate: illegal_parameter, not decrypt_error (TLSfuzzer
+    // test-tls13-ecdsa-in-certificate-verify "check ecdsa_secp384r1_sha384 signature is refused",
+    // test-tls13-eddsa-in-certificate-verify "check ecdsa_secp256r1_sha256 signature is refused",
+    // test-tls13-mldsa-in-certificate-verify "check mldsa65 signature advertised as ...").
+    for (kt, label) in [
+        (KeyType::EcdsaP256, SignatureScheme::ECDSA_NISTP384_SHA384),
+        (KeyType::EcdsaP256, SignatureScheme::ECDSA_NISTP521_SHA512),
+        (KeyType::EcdsaP256, SignatureScheme::RSA_PSS_SHA256),
+        (KeyType::EcdsaP256, SignatureScheme::ED25519),
+        (KeyType::Ed25519, SignatureScheme::ECDSA_NISTP256_SHA256),
+        (KeyType::Ed25519, SignatureScheme::ECDSA_NISTP384_SHA384),
+        (KeyType::Rsa2048, SignatureScheme::ECDSA_NISTP256_SHA256),
+    ] {
+        assert_eq!(
+            client_cert_verify_alert(kt, Some(label), false),
+            AlertDescription::IllegalParameter,
+            "{kt:?} as {label:?}"
+        );
+    }
+}
+
+#[test]
+fn server_still_answers_a_bad_client_certificate_verify_signature_with_decrypt_error() {
+    // The control: the right scheme for the key but a signature that does not verify stays
+    // decrypt_error (RFC 8446 6.2; TLSfuzzer "check that fuzzed signatures are rejected").
+    for kt in [KeyType::EcdsaP256, KeyType::Ed25519, KeyType::Rsa2048] {
+        assert_eq!(
+            client_cert_verify_alert(kt, None, true),
+            AlertDescription::DecryptError,
+            "{kt:?}"
+        );
+    }
+}
