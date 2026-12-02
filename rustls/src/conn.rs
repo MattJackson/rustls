@@ -1176,7 +1176,7 @@ impl<Data> ConnectionCore<Data> {
 
         let locator = Locator::new(buffer);
 
-        loop {
+        'records: loop {
             let mut iter = DeframerIter::new(&mut buffer[buffer_progress.processed()..]);
 
             let (message, processed) = loop {
@@ -1259,8 +1259,15 @@ impl<Data> ConnectionCore<Data> {
                         ));
                     }
 
-                    // failed decryption during trial decryption.
-                    Ok(None) => continue,
+                    // failed decryption during trial decryption: the record is skipped, so it is
+                    // consumed now (as a non-handshake record is), never left in the buffer to be
+                    // trial-decrypted, and charged against the skip budget, again on the next call.
+                    Ok(None) => {
+                        let skipped = iter.bytes_consumed();
+                        buffer_progress.add_processed(skipped);
+                        buffer_progress.add_discard(skipped);
+                        continue 'records;
+                    }
 
                     Ok(Some(message)) => message,
 
