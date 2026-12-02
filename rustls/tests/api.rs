@@ -10878,3 +10878,47 @@ fn server_answers_a_record_over_every_record_limit_with_record_overflow() {
     );
     assert_fatal_alert(&out, AlertDescription::RecordOverflow);
 }
+
+#[test]
+fn server_skips_rejected_early_data_that_ends_a_read_only_once() {
+    // A rejected early-data record is trial-decrypted, fails and is skipped (RFC 8446 4.2.10).
+    // When it is the last complete record of a read, it must still be consumed: otherwise the
+    // next process_new_packets trial-decrypts it again, charges the skip budget twice and ends
+    // the handshake with bad_record_mac (TLSfuzzer test-tls13-0rtt-garbage "handshake with
+    // invalid 0-RTT").
+    let kt = KeyType::Rsa2048;
+    let provider = provider::default_provider();
+    let mut client_config = make_client_config(kt, &provider);
+    client_config.enable_early_data = true;
+    client_config.resumption = Resumption::store(Arc::new(ClientStorage::new()));
+    let mut server_config = make_server_config(kt, &provider);
+    server_config.max_early_data_size = 16384;
+    let (client_config, server_config) = (Arc::new(client_config), Arc::new(server_config));
+
+    let (mut client, mut server) = make_pair_for_arc_configs(&client_config, &server_config);
+    do_handshake(&mut client, &mut server);
+
+    let (mut client, mut server) = make_pair_for_arc_configs(&client_config, &server_config);
+    let early = vec![0x5a; 12000];
+    assert_eq!(
+        client
+            .early_data()
+            .unwrap()
+            .write(&early)
+            .unwrap(),
+        early.len()
+    );
+    server.reject_early_data();
+
+    // ClientHello and the early data in one read.
+    transfer(&mut client, &mut server);
+    server.process_new_packets().unwrap();
+    transfer(&mut server, &mut client);
+    client.process_new_packets().unwrap();
+
+    // The client's Finished in the next one.
+    transfer(&mut client, &mut server);
+    server.process_new_packets().unwrap();
+    assert!(!server.is_handshaking());
+    assert!(!client.is_early_data_accepted());
+}
