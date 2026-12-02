@@ -463,7 +463,11 @@ impl AsRef<ProtocolName> for SingleProtocolName {
 pub(crate) struct KeyShareEntry {
     pub(crate) group: NamedGroup,
     /// RFC8446: `opaque key_exchange<1..2^16-1>;`
-    pub(crate) payload: PayloadU16<NonEmpty>,
+    ///
+    /// Decoded even when empty: a TLS 1.3 server answers an empty share with `illegal_parameter`
+    /// (no valid public value, RFC 8446 4.2.8) and a client with `decode_error`, as before; both
+    /// check it themselves.
+    pub(crate) payload: PayloadU16<MaybeEmpty>,
 }
 
 impl KeyShareEntry {
