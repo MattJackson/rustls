@@ -9756,3 +9756,171 @@ fn ml_dsa() {
     let mut server = ServerConnection::new(Arc::new(server_config)).unwrap();
     do_handshake(&mut client, &mut server);
 }
+
+/// A completed TLS 1.3 pair over TLS13_AES_256_GCM_SHA384 and an encrypter for the client's
+/// application traffic keys (sequence 0: the client has sent nothing under them yet).
+fn tls13_pair_with_client_application_encrypter() -> (
+    ClientConnection,
+    ServerConnection,
+    Box<dyn rustls::crypto::cipher::MessageEncrypter>,
+) {
+    let SupportedCipherSuite::Tls13(suite) = cipher_suite::TLS13_AES_256_GCM_SHA384 else {
+        unreachable!();
+    };
+    let provider = CryptoProvider {
+        cipher_suites: vec![cipher_suite::TLS13_AES_256_GCM_SHA384],
+        ..provider::default_provider()
+    };
+    let kt = KeyType::Rsa2048;
+    let key_log = Arc::new(KeyLogToVec::new("client"));
+    let mut client_config = make_client_config(kt, &provider);
+    client_config.key_log = key_log.clone();
+    let (mut client, mut server) =
+        make_pair_for_configs(client_config, make_server_config(kt, &provider));
+    do_handshake(&mut client, &mut server);
+
+    let secret = key_log
+        .take()
+        .into_iter()
+        .find(|item| item.label == "CLIENT_TRAFFIC_SECRET_0")
+        .unwrap()
+        .secret;
+    let expander = suite
+        .hkdf_provider
+        .expander_for_okm(&OkmBlock::new(&secret));
+    let encrypter = suite.aead_alg.encrypter(
+        hkdf_expand_label::<AeadKey, 32>(&*expander, b"key"),
+        hkdf_expand_label::<Iv, 12>(&*expander, b"iv"),
+    );
+    (client, server, encrypter)
+}
+
+/// Feed `wire` to `server`, then hand whatever it answers to `client` and return the error each
+/// side ends with.
+fn server_error_and_client_view(
+    client: &mut ClientConnection,
+    server: &mut ServerConnection,
+    wire: &[u8],
+) -> (Error, Error) {
+    let mut rd = wire;
+    while !rd.is_empty() {
+        server.read_tls(&mut rd).unwrap();
+    }
+    let server_err = server
+        .process_new_packets()
+        .unwrap_err();
+    transfer(server, client);
+    let client_err = client
+        .process_new_packets()
+        .unwrap_err();
+    (server_err, client_err)
+}
+
+#[test]
+fn server_answers_an_oversized_tls13_ciphertext_with_record_overflow_before_decrypting() {
+    // RFC 8446 5.2: TLSCiphertext.length "MUST NOT exceed 2^14 + 256 bytes. An endpoint that
+    // receives a record that exceeds this length MUST terminate the connection with a
+    // record_overflow alert", whatever its tag (TLSfuzzer test-tls13-record-layer-limits,
+    // "too big ciphertext with size 2**14 + 256 and fuzzed tag").
+    let (mut client, mut server, _) = tls13_pair_with_client_application_encrypter();
+    let len = 16384 + 256 + 1;
+    let mut wire = vec![0x17, 0x03, 0x03];
+    wire.extend_from_slice(&(len as u16).to_be_bytes());
+    wire.extend(vec![0x5a; len]);
+    let (server_err, client_err) = server_error_and_client_view(&mut client, &mut server, &wire);
+    assert_eq!(server_err, Error::PeerSentOversizedRecord);
+    assert_eq!(
+        client_err,
+        Error::AlertReceived(AlertDescription::RecordOverflow)
+    );
+}
+
+#[test]
+fn server_answers_a_maximal_tls13_ciphertext_with_a_bad_tag_with_bad_record_mac() {
+    // The control: at exactly 2^14 + 256 the record is decrypted, and a bad tag is bad_record_mac.
+    let (mut client, mut server, _) = tls13_pair_with_client_application_encrypter();
+    let len = 16384 + 256;
+    let mut wire = vec![0x17, 0x03, 0x03];
+    wire.extend_from_slice(&(len as u16).to_be_bytes());
+    wire.extend(vec![0x5a; len]);
+    let (server_err, client_err) = server_error_and_client_view(&mut client, &mut server, &wire);
+    assert_eq!(server_err, Error::DecryptError);
+    assert_eq!(
+        client_err,
+        Error::AlertReceived(AlertDescription::BadRecordMac)
+    );
+}
+
+#[test]
+fn server_answers_an_empty_encrypted_alert_with_unexpected_message() {
+    // An Alert record with no alert in it is not an alert that failed to decode but a record that
+    // is not allowed (RFC 8446 5.1: zero-length fragments are only allowed for application data;
+    // TLSfuzzer test-tls13-empty-alert): unexpected_message, not decode_error.
+    let (mut client, mut server, mut encrypter) = tls13_pair_with_client_application_encrypter();
+    let empty_alert = PlainMessage {
+        typ: ContentType::Alert,
+        version: ProtocolVersion::TLSv1_2,
+        payload: Payload::new(Vec::new()),
+    };
+    let wire = encrypter
+        .encrypt(empty_alert.borrow_outbound(), 0)
+        .unwrap()
+        .encode();
+    let (_, client_err) = server_error_and_client_view(&mut client, &mut server, &wire);
+    assert_eq!(
+        client_err,
+        Error::AlertReceived(AlertDescription::UnexpectedMessage)
+    );
+}
+
+#[cfg(feature = "tls12")]
+#[test]
+fn server_answers_a_two_byte_change_cipher_spec_with_unexpected_message() {
+    // RFC 5246 7.1: a ChangeCipherSpec "consists of a single byte of value 1"; anything else is
+    // not a ChangeCipherSpec, so it is a message out of place, as RFC 8446 5 says for TLS 1.3
+    // (TLSfuzzer test-ccs "two bytes long CCS").
+    let provider = provider::default_provider();
+    let (_, mut server) = make_pair(KeyType::Rsa2048, &provider);
+    server
+        .read_tls(&mut tls12_client_hello(false).as_slice())
+        .unwrap();
+    server.process_new_packets().unwrap();
+    let mut flight = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut flight).unwrap();
+    }
+
+    let ccs = [0x14, 0x03, 0x03, 0x00, 0x02, 0x01, 0x01];
+    server
+        .read_tls(&mut ccs.as_slice())
+        .unwrap();
+    assert!(server.process_new_packets().is_err());
+    let mut out = Vec::new();
+    server.write_tls(&mut out).unwrap();
+    assert_eq!(
+        out,
+        build_alert(AlertLevel::Fatal, AlertDescription::UnexpectedMessage, &[])
+    );
+}
+
+#[test]
+fn server_answers_a_first_handshake_message_that_is_not_a_client_hello_with_unexpected_message() {
+    // A server's first handshake message must be a ClientHello (RFC 8446 4.1.2, RFC 5246 7.4.1.2):
+    // any other type is unexpected_message, even when its body would not decode as that type
+    // (TLSfuzzer test-invalid-client-hello-w-record-overflow "Client Hello type fuzz").
+    for typ in [2u8, 4, 5, 6, 8, 11, 13, 14, 15, 22, 24, 25, 254] {
+        let mut hello = tls13_client_hello(
+            ProtocolVersion::TLSv1_2,
+            &[SignatureScheme::RSA_PSS_SHA256],
+            &[NamedGroup::secp256r1],
+            NamedGroup::secp256r1,
+        );
+        assert_eq!(hello[5], u8::from(HandshakeType::ClientHello));
+        hello[5] = typ;
+        assert_eq!(
+            server_refusal_of(hello),
+            build_alert(AlertLevel::Fatal, AlertDescription::UnexpectedMessage, &[]),
+            "handshake type {typ}"
+        );
+    }
+}
