@@ -7262,6 +7262,234 @@ fn server_takes_a_tls12_hello_without_fallback_scsv_or_when_tls12_is_its_highest
     assert!(server.wants_write());
 }
 
+/// A TLS 1.3 ClientHello (only TLS13_AES_128_GCM_SHA256) with the given legacy_version, signature
+/// algorithms, supported_groups and one key share for `share_group`.
+fn tls13_client_hello(
+    legacy_version: ProtocolVersion,
+    sig_algs: &[SignatureScheme],
+    groups: &[NamedGroup],
+    share_group: NamedGroup,
+) -> Vec<u8> {
+    let mut schemes = Vec::new();
+    for scheme in sig_algs {
+        schemes.extend_from_slice(&scheme.to_array());
+    }
+    let mut group_list = Vec::new();
+    for group in groups {
+        group_list.extend_from_slice(&group.to_array());
+    }
+    let mut share = encoding::Extension::new_dummy_key_share();
+    share.body[2..4].copy_from_slice(&share_group.to_array());
+    encoding::message_framing(
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        encoding::client_hello(
+            legacy_version,
+            &[0u8; 32],
+            &[0],
+            vec![CipherSuite::TLS13_AES_128_GCM_SHA256],
+            vec![
+                encoding::Extension {
+                    typ: ExtensionType::SignatureAlgorithms,
+                    body: encoding::len_u16(schemes),
+                },
+                encoding::Extension {
+                    typ: ExtensionType::EllipticCurves,
+                    body: encoding::len_u16(group_list),
+                },
+                encoding::Extension::new_versions(),
+                share,
+            ],
+        ),
+    )
+}
+
+/// Feed `hello` to a fresh RSA server and return its first output, asserting the handshake failed.
+fn server_refusal_of(hello: Vec<u8>) -> Vec<u8> {
+    let provider = provider::default_provider();
+    let (_, mut server) = make_pair(KeyType::Rsa2048, &provider);
+    server
+        .read_tls(&mut hello.as_slice())
+        .unwrap();
+    assert!(server.process_new_packets().is_err());
+    let mut out = Vec::new();
+    server.write_tls(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn server_takes_a_well_formed_tls13_hello() {
+    // The control for the refusals below: the same hello with PSS, a matching share and 0x0303.
+    let provider = provider::default_provider();
+    let (_, mut server) = make_pair(KeyType::Rsa2048, &provider);
+    server
+        .read_tls(
+            &mut tls13_client_hello(
+                ProtocolVersion::TLSv1_2,
+                &[SignatureScheme::RSA_PSS_SHA256],
+                &[NamedGroup::secp256r1],
+                NamedGroup::secp256r1,
+            )
+            .as_slice(),
+        )
+        .unwrap();
+    server.process_new_packets().unwrap();
+    assert!(server.wants_write());
+}
+
+#[test]
+fn server_refuses_a_hello_with_legacy_version_at_or_below_ssl3() {
+    // RFC 8446 appendix D.5: a ClientHello.legacy_version of 0x0300 or less is a fatal
+    // protocol_version, supported_versions or not (TLSfuzzer test-tls13-legacy-version).
+    for legacy in [
+        ProtocolVersion::SSLv3,
+        ProtocolVersion::Unknown(0x0000),
+        ProtocolVersion::Unknown(0x0102),
+        ProtocolVersion::Unknown(0x0200),
+    ] {
+        let out = server_refusal_of(tls13_client_hello(
+            legacy,
+            &[SignatureScheme::RSA_PSS_SHA256],
+            &[NamedGroup::secp256r1],
+            NamedGroup::secp256r1,
+        ));
+        assert_eq!(
+            out,
+            build_alert(AlertLevel::Fatal, AlertDescription::ProtocolVersion, &[]),
+            "{legacy:?}"
+        );
+    }
+}
+
+#[test]
+fn server_refuses_tls13_without_a_usable_signature_scheme_before_server_hello() {
+    // RFC 8446 4.2.3: RSASSA-PKCS1-v1_5 (and SHA-1/SHA-224 schemes) never sign a TLS 1.3
+    // CertificateVerify; rsa_pss_pss_* need an RSASSA-PSS key. With nothing usable for the
+    // certificate the server answers handshake_failure instead of a ServerHello (TLSfuzzer
+    // test-tls13-pkcs-signature, test-tls13-rsa-signatures, test-tls13-signature-algorithms).
+    for offered in [
+        &[SignatureScheme::RSA_PKCS1_SHA256][..],
+        &[
+            SignatureScheme::RSA_PKCS1_SHA1,
+            SignatureScheme::RSA_PKCS1_SHA512,
+        ][..],
+        // rsa_pss_pss_sha256: needs an RSASSA-PSS key
+        &[SignatureScheme::Unknown(0x0809)][..],
+        &[SignatureScheme::ECDSA_NISTP256_SHA256][..],
+    ] {
+        let out = server_refusal_of(tls13_client_hello(
+            ProtocolVersion::TLSv1_2,
+            offered,
+            &[NamedGroup::secp256r1],
+            NamedGroup::secp256r1,
+        ));
+        assert_eq!(
+            out,
+            build_alert(AlertLevel::Fatal, AlertDescription::HandshakeFailure, &[]),
+            "{offered:?}"
+        );
+    }
+}
+
+#[test]
+fn server_refuses_a_key_share_for_a_group_missing_from_supported_groups() {
+    // RFC 8446 4.2.8: each KeyShareEntry must name a group in supported_groups; the server
+    // aborts with illegal_parameter rather than retrying (TLSfuzzer test-tls13-obsolete-curves
+    // "inconsistent extensions").
+    let out = server_refusal_of(tls13_client_hello(
+        ProtocolVersion::TLSv1_2,
+        &[SignatureScheme::RSA_PSS_SHA256],
+        &[NamedGroup::secp256r1],
+        NamedGroup::X25519,
+    ));
+    assert_eq!(
+        out,
+        build_alert(AlertLevel::Fatal, AlertDescription::IllegalParameter, &[])
+    );
+}
+
+/// A TLS 1.3 ClientHello with PSS, secp256r1 and, when `share`, a secp256r1 key share (else an
+/// empty key_share, which draws a HelloRetryRequest); `reversed` sends the extensions backwards.
+fn retry_client_hello(share: bool, reversed: bool) -> Vec<u8> {
+    let key_share = if share {
+        encoding::Extension::new_dummy_key_share()
+    } else {
+        encoding::Extension {
+            typ: ExtensionType::KeyShare,
+            body: vec![0, 0],
+        }
+    };
+    let mut extensions = vec![
+        encoding::Extension {
+            typ: ExtensionType::SignatureAlgorithms,
+            body: encoding::len_u16(
+                SignatureScheme::RSA_PSS_SHA256
+                    .to_array()
+                    .to_vec(),
+            ),
+        },
+        encoding::Extension::new_kx_groups(),
+        encoding::Extension::new_versions(),
+        key_share,
+    ];
+    if reversed {
+        extensions.reverse();
+    }
+    encoding::message_framing(
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        encoding::client_hello(
+            ProtocolVersion::TLSv1_2,
+            &[0u8; 32],
+            &[0],
+            vec![CipherSuite::TLS13_AES_128_GCM_SHA256],
+            extensions,
+        ),
+    )
+}
+
+/// Run a retry: the first hello draws a HelloRetryRequest, then the second (reordered or not) is
+/// processed. Returns the result and what the server wrote after the retry.
+fn second_client_hello(reversed: bool) -> (Result<(), Error>, Vec<u8>) {
+    let provider = provider::default_provider();
+    let (_, mut server) = make_pair(KeyType::Rsa2048, &provider);
+    server
+        .read_tls(&mut retry_client_hello(false, false).as_slice())
+        .unwrap();
+    server.process_new_packets().unwrap();
+    let mut retry = Vec::new();
+    server.write_tls(&mut retry).unwrap();
+    assert_eq!(&retry[11..43], HRR_RANDOM_VALUE, "no HelloRetryRequest");
+
+    server
+        .read_tls(&mut retry_client_hello(true, reversed).as_slice())
+        .unwrap();
+    let result = server.process_new_packets().map(|_| ());
+    let mut out = Vec::new();
+    server.write_tls(&mut out).unwrap();
+    (result, out)
+}
+
+#[test]
+fn server_takes_a_second_client_hello_in_the_first_ones_order() {
+    let (result, out) = second_client_hello(false);
+    result.unwrap();
+    assert!(!out.is_empty());
+}
+
+#[test]
+fn server_refuses_a_second_client_hello_with_reordered_extensions() {
+    // RFC 8446 4.1.2: after a HelloRetryRequest the client sends the same ClientHello, changing
+    // only key_share, cookie, early_data, pre_shared_key and padding. Reordered extensions are
+    // an illegal_parameter (TLSfuzzer test-tls13-shuffled-extentions "HRR reversed order").
+    let (result, out) = second_client_hello(true);
+    assert!(result.is_err());
+    assert_eq!(
+        out,
+        build_alert(AlertLevel::Fatal, AlertDescription::IllegalParameter, &[])
+    );
+}
+
 #[test]
 fn client_connection_rejects_record_containing_subsequent_messages() {
     let mut server_flight = encoding::server_hello(
