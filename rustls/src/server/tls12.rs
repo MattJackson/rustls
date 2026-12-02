@@ -24,7 +24,8 @@ use crate::msgs::ccs::ChangeCipherSpecPayload;
 use crate::msgs::codec::Codec;
 use crate::msgs::handshake::{
     CertificateChain, ClientKeyExchangeParams, HandshakeMessagePayload, HandshakePayload,
-    NewSessionTicketPayload, NewSessionTicketPayloadTls13, SessionId,
+    KeyExchangeAlgorithm, NewSessionTicketPayload, NewSessionTicketPayloadTls13, SessionId,
+    SupportedEcPointFormats,
 };
 use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist;
@@ -335,6 +336,14 @@ mod client_hello {
         let mut ep = hs::ExtensionProcessing::new(extra_exts);
         ep.process_common(config, cx, ocsp_response, hello, resumedata)?;
         ep.process_tls12(config, hello, using_ems);
+
+        // "A server that selects an ECC cipher suite in response to a ClientHello message
+        // including a Supported Point Formats Extension appends this extension (along with
+        // others) to its ServerHello message, enumerating the point formats it can parse."
+        // -- <https://datatracker.ietf.org/doc/html/rfc8422#section-5.2>
+        if suite.kx == KeyExchangeAlgorithm::ECDHE && hello.ec_point_formats.is_some() {
+            ep.extensions.ec_point_formats = Some(SupportedEcPointFormats::default());
+        }
 
         let sh = HandshakeMessagePayload(HandshakePayload::ServerHello(ServerHelloPayload {
             legacy_version: ProtocolVersion::TLSv1_2,
