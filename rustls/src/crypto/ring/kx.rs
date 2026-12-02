@@ -11,18 +11,18 @@ use crate::msgs::enums::NamedGroup;
 use crate::rand::GetRandomFailed;
 
 /// A key-exchange group supported by *ring*.
-pub(super) struct KxGroup {
+struct KxGroup {
     /// The IANA "TLS Supported Groups" name of the group
-    pub(super) name: NamedGroup,
+    name: NamedGroup,
 
     /// The corresponding ring agreement::Algorithm
-    pub(super) agreement_algorithm: &'static agreement::Algorithm,
+    agreement_algorithm: &'static agreement::Algorithm,
 
     /// Whether the algorithm is allowed by FIPS
     ///
     /// `SupportedKxGroup::fips()` is true if and only if the algorithm is allowed,
     /// _and_ the implementation is FIPS-validated.
-    pub(super) fips_allowed: bool,
+    fips_allowed: bool,
 
     /// aws-lc-rs 1.9 and later accepts more formats of public keys than
     /// just uncompressed.
@@ -36,7 +36,7 @@ pub(super) struct KxGroup {
     /// is consistent with an uncompressed point encoding.  It does not need
     /// to verify that the point is on the curve (if the curve requires that
     /// for security); aws-lc-rs/ring must do that.
-    pub(super) pub_key_validator: fn(&[u8]) -> bool,
+    pub_key_validator: fn(&[u8]) -> bool,
 }
 
 impl SupportedKxGroup for KxGroup {
@@ -108,7 +108,7 @@ pub static SECP384R1: &dyn SupportedKxGroup = &KxGroup {
     pub_key_validator: uncompressed_point,
 };
 
-pub(super) fn uncompressed_point(point: &[u8]) -> bool {
+fn uncompressed_point(point: &[u8]) -> bool {
     // See `UncompressedPointRepresentation`, which is a retelling of
     // SEC1 section 2.3.3 "Elliptic-Curve-Point-to-Octet-String Conversion"
     // <https://datatracker.ietf.org/doc/html/rfc8446#section-4.2.8.2>

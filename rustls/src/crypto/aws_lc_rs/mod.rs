@@ -243,24 +243,8 @@ static SUPPORTED_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms
 /// [`ALL_KX_GROUPS`] is provided as an array of all of these values.
 /// [`DEFAULT_KX_GROUPS`] is provided as an array of this provider's defaults.
 pub mod kx_group {
-    use crate::crypto::SupportedKxGroup;
-    use crate::msgs::enums::NamedGroup;
-
     pub use super::kx::{SECP256R1, SECP384R1, X25519};
     pub use super::pq::{MLKEM768, MLKEM1024, SECP256R1MLKEM768, X25519MLKEM768};
-
-    /// Ephemeral ECDH on secp521r1 (aka NIST-P521): FIPS-approved (SP 800-56A rev3), served by
-    /// AWS-LC in and out of its FIPS module. In neither [`DEFAULT_KX_GROUPS`] nor
-    /// [`ALL_KX_GROUPS`]: a provider opts in.
-    ///
-    /// [`DEFAULT_KX_GROUPS`]: super::DEFAULT_KX_GROUPS
-    /// [`ALL_KX_GROUPS`]: super::ALL_KX_GROUPS
-    pub static SECP521R1: &dyn SupportedKxGroup = &super::kx::KxGroup {
-        name: NamedGroup::secp521r1,
-        agreement_algorithm: &super::ring_like::agreement::ECDH_P521,
-        fips_allowed: true,
-        pub_key_validator: super::kx::uncompressed_point,
-    };
 }
 
 /// A list of the default key exchange groups supported by this provider.
