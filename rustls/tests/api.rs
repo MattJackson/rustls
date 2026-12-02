@@ -10032,3 +10032,72 @@ fn server_still_takes_a_plaintext_alert_before_its_first_decryption() {
         Some(Error::AlertReceived(AlertDescription::DecodeError))
     );
 }
+
+/// Feed a fresh TLS 1.3 server the client's ClientHello followed by `ccs_records` dummy
+/// change_cipher_spec records in one read, then hand everything the server wrote to the client.
+fn tls13_hello_then_change_cipher_specs(ccs_records: usize) -> (Result<(), Error>, Option<Error>) {
+    let provider = provider::default_provider();
+    let (mut client, mut server) = make_pair_for_configs(
+        make_client_config_with_versions(KeyType::Rsa2048, &[&rustls::version::TLS13], &provider),
+        make_server_config(KeyType::Rsa2048, &provider),
+    );
+    let mut wire = Vec::new();
+    while client.wants_write() {
+        client.write_tls(&mut wire).unwrap();
+    }
+    for _ in 0..ccs_records {
+        wire.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+    }
+    server
+        .read_tls(&mut wire.as_slice())
+        .unwrap();
+    let result = server.process_new_packets().map(|_| ());
+    transfer(&mut server, &mut client);
+    (result, client.process_new_packets().err())
+}
+
+#[test]
+fn server_takes_one_dummy_change_cipher_spec_after_its_client_hello() {
+    // Control: RFC 8446 appendix D.4 middlebox compatibility, one CCS after the ClientHello.
+    let (result, client_error) = tls13_hello_then_change_cipher_specs(1);
+    result.unwrap();
+    assert_eq!(client_error, None);
+}
+
+#[test]
+fn server_refuses_a_second_dummy_change_cipher_spec_with_an_alert() {
+    // RFC 8446 appendix D.4: a client sends its dummy change_cipher_spec once. rustls caps them;
+    // the one over the cap is a fatal unexpected_message (RFC 8446 section 5), sent, not just an
+    // error with no alert, which leaves the peer waiting (TLSfuzzer
+    // test-tls13-multiple-ccs-messages "multiple CCS Messages in one TCP packet", "CH and multiple
+    // CCS Messages in one TCP packet", "second CCS before client finished" timed out).
+    let (result, client_error) = tls13_hello_then_change_cipher_specs(2);
+    assert!(result.is_err());
+    assert_eq!(
+        client_error,
+        Some(Error::AlertReceived(AlertDescription::UnexpectedMessage))
+    );
+}
+
+#[test]
+fn second_client_hello_after_a_retry_may_follow_its_own_change_cipher_spec() {
+    // Control: across a HelloRetryRequest the cap allows one CCS per ClientHello, as before.
+    let provider = provider::default_provider();
+    let (_, mut server) = make_pair(KeyType::Rsa2048, &provider);
+    let ccs = [0x14, 0x03, 0x03, 0x00, 0x01, 0x01];
+    let mut first = retry_client_hello(false, false);
+    first.extend_from_slice(&ccs);
+    server
+        .read_tls(&mut first.as_slice())
+        .unwrap();
+    server.process_new_packets().unwrap();
+    let mut retry = Vec::new();
+    server.write_tls(&mut retry).unwrap();
+    assert_eq!(&retry[11..43], HRR_RANDOM_VALUE, "no HelloRetryRequest");
+    let mut second = ccs.to_vec();
+    second.extend(retry_client_hello(true, false));
+    server
+        .read_tls(&mut second.as_slice())
+        .unwrap();
+    server.process_new_packets().unwrap();
+}
