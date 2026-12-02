@@ -6,7 +6,7 @@ use pki_types::CertificateDer;
 use crate::conn::kernel::KernelState;
 use crate::crypto::SupportedKxGroup;
 use crate::enums::{AlertDescription, ContentType, HandshakeType, ProtocolVersion};
-use crate::error::{Error, InvalidMessage, PeerMisbehaved};
+use crate::error::{CertificateError, Error, InvalidMessage, PeerMisbehaved};
 use crate::hash_hs::HandshakeHash;
 use crate::log::{debug, error, warn};
 use crate::msgs::alert::AlertMessagePayload;
@@ -976,6 +976,21 @@ impl CommonState {
             },
             err,
         )
+    }
+
+    /// As [`Self::send_cert_verify_error_alert`], for the signature in a TLS 1.3 CertificateVerify.
+    ///
+    /// RFC 8446 section 4.2.3: a TLS 1.3 signature scheme belongs to one key type (and an ECDSA one
+    /// to one curve). A scheme that does not fit the certificate's public key is a field inconsistent
+    /// with the Certificate, so illegal_parameter; a signature that does not verify under a
+    /// fitting scheme stays decrypt_error.
+    pub(crate) fn send_tls13_signature_error_alert(&mut self, err: Error) -> Error {
+        match &err {
+            Error::InvalidCertificate(
+                CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext { .. },
+            ) => self.send_fatal_alert(AlertDescription::IllegalParameter, err),
+            _ => self.send_cert_verify_error_alert(err),
+        }
     }
 
     pub(crate) fn send_fatal_alert(

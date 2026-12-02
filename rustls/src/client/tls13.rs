@@ -1280,7 +1280,7 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
             )
             .map_err(|err| {
                 cx.common
-                    .send_cert_verify_error_alert(err)
+                    .send_tls13_signature_error_alert(err)
             })?;
 
         cx.common.peer_certificates = Some(self.server_cert.cert_chain.into_owned());
