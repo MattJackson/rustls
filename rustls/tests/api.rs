@@ -10695,3 +10695,170 @@ fn server_takes_a_tls12_hello_listing_an_obsolete_group() {
     server.process_new_packets().unwrap();
     assert!(server.wants_write());
 }
+
+/// A TLS 1.2 ClientHello handshake message (header included) that `make_server_config(Rsa2048)`
+/// accepts, carrying `extra_suites` copies of the GREASE suite 0x0a0a after the two real suites
+/// and an extension of unallocated type 80 with `ext80_len` zero bytes, the shapes TLSfuzzer
+/// test-large-hello uses to grow a hello.
+fn large_client_hello(extra_suites: usize, ext80_len: usize) -> Vec<u8> {
+    let mut suites = vec![0xc0, 0x2f, 0xc0, 0x30];
+    for _ in 0..extra_suites {
+        suites.extend_from_slice(&[0x0a, 0x0a]);
+    }
+    let mut exts = Vec::new();
+    let mut ext = |typ: u16, body: &[u8]| {
+        exts.extend_from_slice(&typ.to_be_bytes());
+        exts.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        exts.extend_from_slice(body);
+    };
+    // supported_groups: x25519, secp256r1
+    ext(0x000a, &[0x00, 0x04, 0x00, 0x1d, 0x00, 0x17]);
+    // ec_point_formats: uncompressed
+    ext(0x000b, &[0x01, 0x00]);
+    // signature_algorithms: rsa_pss_rsae_sha256, rsa_pkcs1_sha256
+    ext(0x000d, &[0x00, 0x04, 0x08, 0x04, 0x04, 0x01]);
+    // extended_master_secret
+    ext(0x0017, &[]);
+    ext(80, &vec![0u8; ext80_len]);
+
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[0x11; 32]);
+    body.push(0);
+    body.extend_from_slice(&(suites.len() as u16).to_be_bytes());
+    body.extend_from_slice(&suites);
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+
+    let mut msg = vec![0x01];
+    msg.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    msg.extend_from_slice(&body);
+    msg
+}
+
+/// Frame `payload` as plaintext handshake records of at most `fragment` bytes each.
+fn handshake_records(payload: &[u8], fragment: usize) -> Vec<u8> {
+    let mut wire = Vec::new();
+    for chunk in payload.chunks(fragment) {
+        wire.extend_from_slice(&[0x16, 0x03, 0x01]);
+        wire.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+        wire.extend_from_slice(chunk);
+    }
+    wire
+}
+
+/// Feed `wire` to a fresh RSA server the way an async driver does (one `read_tls`, then
+/// `process_new_packets`), and return the first error and everything the server wrote.
+fn feed_server(wire: &[u8]) -> (Result<(), Error>, Vec<u8>) {
+    let provider = provider::default_provider();
+    let mut server =
+        ServerConnection::new(Arc::new(make_server_config(KeyType::Rsa2048, &provider))).unwrap();
+    let mut rd = wire;
+    let mut result = Ok(());
+    while !rd.is_empty() {
+        server.read_tls(&mut rd).unwrap();
+        if let Err(err) = server.process_new_packets() {
+            result = Err(err);
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut out).unwrap();
+    }
+    (result, out)
+}
+
+fn assert_server_hello(out: &[u8]) {
+    // a handshake record whose first message is a ServerHello
+    assert_eq!(
+        out[0],
+        0x16,
+        "server wrote {:02x?}",
+        &out[..out.len().min(16)]
+    );
+    assert_eq!(out[5], 0x02);
+}
+
+fn assert_fatal_alert(out: &[u8], description: AlertDescription) {
+    assert_eq!(out.len(), 7, "server wrote {out:02x?}");
+    assert_eq!(out[0], 0x15);
+    assert_eq!(&out[5..], &[2, u8::from(description)]);
+}
+
+#[test]
+fn server_accepts_a_client_hello_just_under_64k_in_full_records() {
+    // TLSfuzzer test-large-hello "ext #80, 65413 bytes": the hello body is 65512 bytes (under
+    // 0xffff), but its wire bytes with five record headers are over 0xffff. The handshake cap
+    // counts the handshake message, not the record framing around it.
+    let hello = large_client_hello(0, 65413);
+    assert!(hello.len() - 4 < 0xffff);
+    let (result, out) = feed_server(&handshake_records(&hello, 16384));
+    assert_eq!(result, Ok(()));
+    assert_server_hello(&out);
+}
+
+#[test]
+fn server_accepts_a_client_hello_just_under_64k_in_two_byte_records() {
+    // TLSfuzzer test-large-hello "fragmented padding ext": every record carries two bytes of the
+    // hello, so the framing is 2.5 times the payload. Only the payload counts.
+    let hello = large_client_hello(0, 0xff00);
+    let (result, out) = feed_server(&handshake_records(&hello, 2));
+    assert_eq!(result, Ok(()));
+    assert_server_hello(&out);
+}
+
+#[test]
+fn server_accepts_the_largest_well_formed_client_hello() {
+    // TLSfuzzer test-large-hello "huge hello": cipher_suites and extensions both filled to their
+    // u16 limits. A ClientHello's own vectors bound it at 131396 bytes (RFC 5246 7.4.1.2,
+    // RFC 8446 4.1.2); every hello within that bound is decoded, not refused for size.
+    let hello = large_client_hello(0xfffe / 2 - 2, 0xffff - 4 - 30);
+    assert!(hello.len() - 4 > 0x1ffff);
+    let (result, out) = feed_server(&handshake_records(&hello, 16384));
+    assert_eq!(result, Ok(()));
+    assert_server_hello(&out);
+}
+
+#[test]
+fn server_answers_a_client_hello_over_its_structural_maximum_with_decode_error() {
+    // TLSfuzzer test-truncating-of-client-hello "huge pad": a hello declaring a body longer than
+    // any well-formed ClientHello is refused with a fatal decode_error, never a bare close.
+    let mut hello = large_client_hello(0, 16);
+    let len = 131396 + 512;
+    hello[1..4].copy_from_slice(&(len as u32).to_be_bytes()[1..]);
+    hello.resize(4 + len, 0);
+    let (result, out) = feed_server(&handshake_records(&hello, 16384));
+    assert_eq!(
+        result,
+        Err(Error::InvalidMessage(
+            InvalidMessage::HandshakePayloadTooLarge
+        ))
+    );
+    assert_fatal_alert(&out, AlertDescription::DecodeError);
+}
+
+#[test]
+fn server_answers_a_plaintext_record_over_2_14_with_record_overflow() {
+    // RFC 8446 5.1 / RFC 5246 6.2.1: TLSPlaintext.length "MUST NOT exceed 2^14 bytes. An
+    // endpoint that receives a record that exceeds this length MUST terminate the connection
+    // with a record_overflow alert" (TLSfuzzer test-tls13-record-layer-limits "too big
+    // ClientHello msg", test-record-layer-fragmentation "over fragmentation limit").
+    let hello = large_client_hello(0, 16384 - 4 - 80);
+    let hello = large_client_hello(0, 16384 - 4 - 80 + (16385 - hello.len()));
+    assert_eq!(hello.len(), 16385);
+    let (result, out) = feed_server(&handshake_records(&hello, 16385));
+    assert_eq!(result, Err(Error::PeerSentOversizedRecord));
+    assert_fatal_alert(&out, AlertDescription::RecordOverflow);
+}
+
+#[test]
+fn server_accepts_a_plaintext_record_of_exactly_2_14() {
+    // The control: a 2^14-byte plaintext record is legal.
+    let hello = large_client_hello(0, 16384 - 4 - 80);
+    let hello = large_client_hello(0, 16384 - 4 - 80 + (16384 - hello.len()));
+    assert_eq!(hello.len(), 16384);
+    let (result, out) = feed_server(&handshake_records(&hello, 16384));
+    assert_eq!(result, Ok(()));
+    assert_server_hello(&out);
+}
