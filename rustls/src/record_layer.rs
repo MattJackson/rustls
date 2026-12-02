@@ -214,6 +214,11 @@ impl RecordLayer {
         self.has_decrypted
     }
 
+    /// Return true if incoming records are decrypted.
+    pub(crate) fn is_decrypting(&self) -> bool {
+        self.decrypt_state == DirectionState::Active
+    }
+
     pub(crate) fn write_seq(&self) -> u64 {
         self.write_seq
     }

@@ -323,6 +323,10 @@ pub enum PeerMisbehaved {
     /// A TLS 1.2 ClientHello carried TLS_FALLBACK_SCSV to a server that would have negotiated a
     /// higher version (RFC 7507).
     InappropriateFallback,
+    /// A ChangeCipherSpec whose payload is not the single byte 1 (RFC 5246 section 7.1).
+    MalformedChangeCipherSpec,
+    /// An Alert record with no alert in it (RFC 8446 section 5.1).
+    EmptyAlert,
 }
 
 impl From<PeerMisbehaved> for Error {
