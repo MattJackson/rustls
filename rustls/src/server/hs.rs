@@ -467,6 +467,34 @@ impl ExpectClientHello {
                 }
                 _ => {}
             }
+
+            // RFC 8446 section 4.2.7: the obsolete_RESERVED groups "are used in previous versions
+            // of TLS and MUST NOT be offered or negotiated by TLS 1.3 implementations". A TLS 1.3
+            // ClientHello offering one, in supported_groups or key_share, is refused.
+            let obsolete = |group: NamedGroup| {
+                matches!(
+                    u16::from(group),
+                    0x0001..=0x0016 | 0x001a..=0x001c | 0xff01..=0xff02
+                )
+            };
+            if client_hello
+                .named_groups
+                .as_deref()
+                .is_some_and(|groups| groups.iter().copied().any(obsolete))
+                || client_hello
+                    .key_shares
+                    .as_deref()
+                    .is_some_and(|shares| {
+                        shares
+                            .iter()
+                            .any(|share| obsolete(share.group))
+                    })
+            {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::OfferedObsoleteGroupForTls13,
+                ));
+            }
         }
 
         cx.common.negotiated_version = Some(version);

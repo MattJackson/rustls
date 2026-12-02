@@ -332,6 +332,8 @@ pub enum PeerMisbehaved {
     /// A TLS 1.3 handshake record arrived unprotected after the record layer started decrypting
     /// (RFC 8446 section 5.2: protected records always have outer type application_data).
     UnprotectedHandshakeRecord,
+    /// A TLS 1.3 ClientHello offered an obsolete_RESERVED group (RFC 8446 4.2.7).
+    OfferedObsoleteGroupForTls13,
 }
 
 impl From<PeerMisbehaved> for Error {
