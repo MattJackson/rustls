@@ -1246,7 +1246,7 @@ impl State<ServerConnectionData> for ExpectCertificateVerify {
         if let Err(e) = rc {
             return Err(cx
                 .common
-                .send_cert_verify_error_alert(e));
+                .send_tls13_signature_error_alert(e));
         }
 
         trace!("client CertificateVerify OK");
