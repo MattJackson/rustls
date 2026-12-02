@@ -900,6 +900,8 @@ impl ExpectServerHelloOrHelloRetryRequest {
         trace!("Got HRR {hrr:?}");
 
         cx.common.check_aligned_handshake()?;
+        cx.common
+            .hello_retry_request_exchanged();
 
         // We always send a key share when TLS 1.3 is enabled.
         let offered_key_share = self.next.offered_key_share.unwrap();

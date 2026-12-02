@@ -1176,6 +1176,13 @@ impl CommonState {
         self.temper_counters
             .received_tls13_change_cipher_spec()
     }
+
+    /// A HelloRetryRequest was sent or received: the second ClientHello may bring its own dummy
+    /// change_cipher_spec (RFC 8446 appendix D.4).
+    pub(crate) fn hello_retry_request_exchanged(&mut self) {
+        self.temper_counters
+            .allow_middlebox_ccs_after_retry();
+    }
 }
 
 #[cfg(feature = "std")]
@@ -1446,6 +1453,12 @@ impl TemperCounters {
         }
     }
 
+    fn allow_middlebox_ccs_after_retry(&mut self) {
+        self.allowed_middlebox_ccs = self
+            .allowed_middlebox_ccs
+            .saturating_add(1);
+    }
+
     fn received_app_data(&mut self) {
         self.allowed_key_update_requests = Self::INITIAL_KEY_UPDATE_REQUESTS;
     }
@@ -1468,11 +1481,12 @@ impl Default for TemperCounters {
 
             allowed_key_update_requests: Self::INITIAL_KEY_UPDATE_REQUESTS,
 
-            // At most two CCS are allowed: one after each ClientHello (recall a second
-            // ClientHello happens after a HelloRetryRequest).
+            // One CCS is allowed per ClientHello: one now, and one more when a
+            // HelloRetryRequest brings a second ClientHello (`allow_middlebox_ccs_after_retry`).
+            // RFC 8446 appendix D.4 has each peer send one.
             //
             // note BoringSSL allows up to 32.
-            allowed_middlebox_ccs: 2,
+            allowed_middlebox_ccs: 1,
         }
     }
 }
