@@ -10268,3 +10268,89 @@ fn server_refuses_key_share_without_supported_groups_with_missing_extension() {
         build_alert(AlertLevel::Fatal, AlertDescription::MissingExtension, &[])
     );
 }
+
+#[test]
+fn server_refuses_an_empty_key_exchange_in_a_key_share_with_illegal_parameter() {
+    // RFC 8446 4.2.8: KeyShareEntry.key_exchange is `opaque key_exchange<1..2^16-1>` and must
+    // hold a valid public value for its group; an empty one is an illegal_parameter, whether its
+    // group is the one the server picks or not (TLSfuzzer test-tls13-crfg-curves "empty x25519
+    // key share", "empty x448 key share"; today decode_error).
+    for (groups, shares) in [
+        (
+            vec![NamedGroup::X25519],
+            vec![key_share_entry(NamedGroup::X25519, &[])],
+        ),
+        (
+            vec![NamedGroup::secp256r1],
+            vec![key_share_entry(NamedGroup::secp256r1, &[])],
+        ),
+        // a group the server does not implement (x448)
+        (
+            vec![NamedGroup::X448],
+            vec![key_share_entry(NamedGroup::X448, &[])],
+        ),
+        // the empty share is not the one the server would use
+        (
+            vec![NamedGroup::secp256r1, NamedGroup::X25519],
+            vec![
+                p256_key_share_entry(),
+                key_share_entry(NamedGroup::X25519, &[]),
+            ],
+        ),
+    ] {
+        let out = server_refusal_of(tls13_hello_with_groups_and_shares(
+            Some(&groups),
+            Some(&shares),
+        ));
+        assert_eq!(
+            out,
+            build_alert(AlertLevel::Fatal, AlertDescription::IllegalParameter, &[]),
+            "{groups:?}"
+        );
+    }
+}
+
+#[test]
+fn client_still_refuses_an_empty_key_exchange_in_the_server_hello_with_decode_error() {
+    // The client side keeps its behaviour: an empty ServerHello key_share is a decode_error.
+    let provider = provider::default_provider();
+    let (mut client, _) = make_pair(KeyType::Rsa2048, &provider);
+    let mut hello = Vec::new();
+    client.write_tls(&mut hello).unwrap();
+    let mut share = NamedGroup::X25519.to_array().to_vec();
+    share.extend_from_slice(&[0, 0]);
+    client
+        .read_tls(
+            &mut encoding::message_framing(
+                ContentType::Handshake,
+                ProtocolVersion::TLSv1_2,
+                encoding::server_hello(
+                    ProtocolVersion::TLSv1_2,
+                    &[0u8; 32],
+                    &[0],
+                    CipherSuite::TLS13_AES_128_GCM_SHA256,
+                    vec![
+                        encoding::Extension::new_versions_server_tls13(),
+                        encoding::Extension {
+                            typ: ExtensionType::KeyShare,
+                            body: share,
+                        },
+                    ],
+                ),
+            )
+            .as_slice(),
+        )
+        .unwrap();
+    assert_eq!(
+        client
+            .process_new_packets()
+            .unwrap_err(),
+        Error::InvalidMessage(InvalidMessage::IllegalEmptyValue)
+    );
+    let mut out = Vec::new();
+    client.write_tls(&mut out).unwrap();
+    assert_eq!(
+        out,
+        build_alert(AlertLevel::Fatal, AlertDescription::DecodeError, &[])
+    );
+}
