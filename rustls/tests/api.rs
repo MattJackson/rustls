@@ -10312,3 +10312,55 @@ fn server_refuses_a_client_certificate_list_with_an_empty_entry() {
         );
     }
 }
+
+/// A TLS 1.3 pair where the server has sent its whole flight and waits for the client's Finished.
+fn tls13_server_awaiting_client_finished() -> (ClientConnection, ServerConnection) {
+    let provider = provider::default_provider();
+    let (mut client, mut server) = make_pair_for_configs(
+        make_client_config_with_versions(KeyType::Rsa2048, &[&rustls::version::TLS13], &provider),
+        make_server_config(KeyType::Rsa2048, &provider),
+    );
+    transfer(&mut client, &mut server);
+    server.process_new_packets().unwrap();
+    transfer(&mut server, &mut client);
+    client.process_new_packets().unwrap();
+    (client, server)
+}
+
+#[test]
+fn server_refuses_a_plaintext_handshake_record_once_tls13_records_are_protected() {
+    // RFC 8446 5.2: every protected record has outer type application_data(23); RFC 8446 5: an
+    // unexpected record type is a fatal unexpected_message. A Finished sent in a plaintext
+    // handshake record is that, not a record that failed to decrypt (bad_record_mac) (TLSfuzzer
+    // test-tls13-finished-plaintext "Unencrypted Finished message").
+    let (mut client, mut server) = tls13_server_awaiting_client_finished();
+    let mut finished = vec![0u8; 32];
+    finished.splice(0..0, [0x14, 0x00, 0x00, 0x20]);
+    let record =
+        encoding::message_framing(ContentType::Handshake, ProtocolVersion::TLSv1_2, finished);
+    server
+        .read_tls(&mut record.as_slice())
+        .unwrap();
+    assert!(server.process_new_packets().is_err());
+    transfer(&mut server, &mut client);
+    assert_eq!(
+        client.process_new_packets().err(),
+        Some(Error::AlertReceived(AlertDescription::UnexpectedMessage))
+    );
+}
+
+#[test]
+fn server_still_takes_a_plaintext_alert_before_its_first_decryption() {
+    // Control: RFC 8446 allows a peer that has not yet installed keys to send a plaintext alert;
+    // the server must keep accepting that (close_notify is a warning, user_canceled too).
+    let (_client, mut server) = tls13_server_awaiting_client_finished();
+    server
+        .read_tls(
+            &mut build_alert(AlertLevel::Fatal, AlertDescription::DecodeError, &[]).as_slice(),
+        )
+        .unwrap();
+    assert_eq!(
+        server.process_new_packets().err(),
+        Some(Error::AlertReceived(AlertDescription::DecodeError))
+    );
+}
