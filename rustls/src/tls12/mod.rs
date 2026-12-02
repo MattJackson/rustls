@@ -326,7 +326,12 @@ pub(crate) fn decode_kx_params<'a, T: KxDecode<'a>>(
     kx_params: &'a [u8],
 ) -> Result<T, Error> {
     let mut rd = Reader::init(kx_params);
-    let kx_params = T::decode(&mut rd, kx_algorithm)?;
+    // A key exchange message that does not decode (a truncated point, a short length prefix) is a
+    // decode_error (RFC 8446 6.2 as RFC 5246 7.2.2 uses it), the same alert as bytes left over,
+    // never a bare close (TLSfuzzer test-ecdhe-rsa-key-exchange-with-bad-messages "truncated
+    // ecdh_Yc value").
+    let kx_params = T::decode(&mut rd, kx_algorithm)
+        .map_err(|err| common.send_fatal_alert(AlertDescription::DecodeError, err))?;
     match rd.any_left() {
         false => Ok(kx_params),
         true => Err(common.send_fatal_alert(
