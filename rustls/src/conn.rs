@@ -1250,8 +1250,17 @@ impl<Data> ConnectionCore<Data> {
                 ));
             }
 
-            self.common_state
-                .received_tls13_change_cipher_spec()?;
+            // Past the cap (one dummy change_cipher_spec per ClientHello, RFC 8446 appendix D.4) a
+            // CCS is an unexpected message: answer it with the alert (RFC 8446 section 5) rather
+            // than failing silently and leaving the peer waiting.
+            if let Err(error) = self
+                .common_state
+                .received_tls13_change_cipher_spec()
+            {
+                return Err(self
+                    .common_state
+                    .send_fatal_alert(AlertDescription::UnexpectedMessage, error));
+            }
             trace!("Dropping CCS");
             return Ok(state);
         }

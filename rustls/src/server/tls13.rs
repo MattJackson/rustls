@@ -265,6 +265,8 @@ mod client_hello {
                     cx.common,
                     selected_kxg.name(),
                 );
+                cx.common
+                    .hello_retry_request_exchanged();
                 emit_fake_ccs(cx.common);
 
                 let skip_early_data = max_early_data_size(self.config.max_early_data_size);
