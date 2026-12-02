@@ -11,6 +11,7 @@ use pki_types::{
     AlgorithmIdentifier, PrivateKeyDer, PrivatePkcs8KeyDer, SubjectPublicKeyInfoDer, alg_id,
 };
 
+use super::ring_like::digest;
 use super::ring_like::rand::SystemRandom;
 use super::ring_like::signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair, RsaKeyPair};
 use crate::crypto::signer::{Signer, SigningKey, public_key_to_spki};
@@ -266,6 +267,28 @@ impl SigningKey for EcdsaSigningKey {
         }
     }
 
+    /// TLS 1.2: an offered ECDSA scheme names only the hash (RFC 5246 section 7.4.1.4.1,
+    /// RFC 8422 section 5.10), so this key signs with any of SHA-256, SHA-384 and SHA-512,
+    /// whatever its curve, its own scheme first. SHA-1 and SHA-224 stay refused (RFC 9155).
+    fn choose_scheme_tls12(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        if let Some(signer) = self.choose_scheme(offered) {
+            return Some(signer);
+        }
+        let scheme = [
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ECDSA_NISTP521_SHA512,
+        ]
+        .into_iter()
+        .find(|scheme| offered.contains(scheme))?;
+        Some(Box::new(EcdsaHashSigner {
+            key: self.key.clone(),
+            scheme,
+            hash: ecdsa_hash(scheme)?,
+            key_hash: ecdsa_hash(self.scheme)?,
+        }))
+    }
+
     fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
         let id = match self.scheme {
             SignatureScheme::ECDSA_NISTP256_SHA256 => alg_id::ECDSA_P256,
@@ -308,6 +331,61 @@ impl Signer for EcdsaSigner {
 
     fn scheme(&self) -> SignatureScheme {
         self.scheme
+    }
+}
+
+/// The hash an ECDSA scheme names, by its TLS 1.2 meaning.
+fn ecdsa_hash(scheme: SignatureScheme) -> Option<&'static digest::Algorithm> {
+    match scheme {
+        SignatureScheme::ECDSA_NISTP256_SHA256 => Some(&digest::SHA256),
+        SignatureScheme::ECDSA_NISTP384_SHA384 => Some(&digest::SHA384),
+        SignatureScheme::ECDSA_NISTP521_SHA512 => Some(&digest::SHA512),
+        _ => None,
+    }
+}
+
+/// A TLS 1.2 ECDSA signer whose hash is not the one its key pair is bound to.
+///
+/// ECDSA signs an integer taken from the hash (SEC 1 v2 section 4.1.3 step 5, FIPS 186-5
+/// section 6.4.1): the leftmost bits of the hash, as many as the curve order has. The key
+/// pair's own hash is exactly as long as its curve order for P-256 and P-384 and shorter
+/// for P-521, so the message hash is cut to that length when longer, or left-padded with
+/// zero bytes when shorter (the same integer), and signed as a digest of the key pair's
+/// own hash.
+struct EcdsaHashSigner {
+    key: Arc<EcdsaKeyPair>,
+    scheme: SignatureScheme,
+    hash: &'static digest::Algorithm,
+    key_hash: &'static digest::Algorithm,
+}
+
+impl Signer for EcdsaHashSigner {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+        let hashed = digest::digest(self.hash, message);
+        let hashed = hashed.as_ref();
+        let width = self.key_hash.output_len();
+        let mut e = vec![0u8; width];
+        if hashed.len() >= width {
+            e.copy_from_slice(&hashed[..width]);
+        } else {
+            e[width - hashed.len()..].copy_from_slice(hashed);
+        }
+        digest::Digest::import_less_safe(&e, self.key_hash)
+            .and_then(|digest| self.key.sign_digest(&digest))
+            .map_err(|_| Error::General("signing failed".into()))
+            .map(|sig| sig.as_ref().into())
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        self.scheme
+    }
+}
+
+impl Debug for EcdsaHashSigner {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EcdsaHashSigner")
+            .field("scheme", &self.scheme)
+            .finish()
     }
 }
 

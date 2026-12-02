@@ -63,6 +63,15 @@ pub trait SigningKey: Debug + Send + Sync {
     /// using the chosen scheme.
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>>;
 
+    /// Choose a `SignatureScheme` from those offered for a TLS 1.2 signature.
+    ///
+    /// In TLS 1.2 an ECDSA scheme names only its hash, never the curve (RFC 5246
+    /// section 7.4.1.4.1, RFC 8422 section 5.10), so a key may sign with schemes
+    /// it cannot use in TLS 1.3. The default is [`SigningKey::choose_scheme`].
+    fn choose_scheme_tls12(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        self.choose_scheme(offered)
+    }
+
     /// Get the RFC 5280-compliant SubjectPublicKeyInfo (SPKI) of this [`SigningKey`] if available.
     fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
         // Opt-out by default

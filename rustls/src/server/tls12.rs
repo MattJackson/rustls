@@ -391,7 +391,7 @@ mod client_hello {
         })?;
 
         let signer = signing_key
-            .choose_scheme(&sigschemes)
+            .choose_scheme_tls12(&sigschemes)
             .ok_or_else(|| Error::General("incompatible signing key".to_string()))?;
         let sigscheme = signer.scheme();
         let sig = signer.sign(&msg)?;
