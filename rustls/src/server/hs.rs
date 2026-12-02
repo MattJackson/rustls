@@ -359,6 +359,9 @@ impl ExpectClientHello {
             ));
         }
 
+        // Also reached through `Acceptor`, which validates the hello before a config exists.
+        refuse_inappropriate_fallback(&self.config, client_hello, cx)?;
+
         let tls13_enabled = self
             .config
             .supports_version(ProtocolVersion::TLSv1_3, cx.common.protocol);
@@ -428,22 +431,6 @@ impl ExpectClientHello {
             });
         }
 
-        // RFC 7507 section 3: "If TLS_FALLBACK_SCSV appears in ClientHello.cipher_suites and the highest
-        // protocol version supported by the server is higher than the version indicated in
-        // ClientHello.client_version, the server MUST respond with a fatal inappropriate_fallback alert".
-        // A TLS 1.2 handshake at a server that speaks TLS 1.3 is exactly that downgrade.
-        if version == ProtocolVersion::TLSv1_2
-            && tls13_enabled
-            && client_hello
-                .cipher_suites
-                .contains(&CipherSuite::TLS_FALLBACK_SCSV)
-        {
-            return Err(cx.common.send_fatal_alert(
-                AlertDescription::InappropriateFallback,
-                PeerMisbehaved::InappropriateFallback,
-            ));
-        }
-
         if version == ProtocolVersion::TLSv1_3 {
             // RFC 8446 section 9.2: "If containing a "supported_groups" extension, it MUST also
             // contain a "key_share" extension, and vice versa. [...] Servers receiving a
@@ -470,17 +457,26 @@ impl ExpectClientHello {
 
             // RFC 8446 section 4.2.7: the obsolete_RESERVED groups "are used in previous versions
             // of TLS and MUST NOT be offered or negotiated by TLS 1.3 implementations". A TLS 1.3
-            // ClientHello offering one, in supported_groups or key_share, is refused.
+            // ClientHello offering one in key_share is refused, and so is a TLS 1.3-only one listing
+            // one in supported_groups. A hello that also offers TLS 1.2 may list them for TLS 1.2,
+            // so there they are only skipped (as tlslite-ng, TLSfuzzer's reference: a key exchange
+            // group forbidden in TLS 1.3 is refused "without advertising support for TLS 1.2";
+            // test-tls13-no-unknown-groups' long lists of unknown groups get handshake_failure).
+            let offers_tls12 = client_hello
+                .supported_versions
+                .as_ref()
+                .is_some_and(|versions| versions.tls12);
             let obsolete = |group: NamedGroup| {
                 matches!(
                     u16::from(group),
                     0x0001..=0x0016 | 0x001a..=0x001c | 0xff01..=0xff02
                 )
             };
-            if client_hello
-                .named_groups
-                .as_deref()
-                .is_some_and(|groups| groups.iter().copied().any(obsolete))
+            if !offers_tls12
+                && client_hello
+                    .named_groups
+                    .as_deref()
+                    .is_some_and(|groups| groups.iter().copied().any(obsolete))
                 || client_hello
                     .key_shares
                     .as_deref()
@@ -844,6 +840,9 @@ impl State<ServerConnectionData> for ExpectClientHello {
     where
         Self: 'm,
     {
+        let hello =
+            require_handshake_msg!(m, HandshakeType::ClientHello, HandshakePayload::ClientHello)?;
+        refuse_inappropriate_fallback(&self.config, hello, cx)?;
         let (client_hello, sig_schemes) =
             process_client_hello(&m, self.previous_hello.is_some(), cx)?;
         self.with_certified_key(sig_schemes, client_hello, &m, cx)
@@ -858,6 +857,49 @@ impl State<ServerConnectionData> for ExpectClientHello {
     fn into_owned(self: Box<Self>) -> NextState<'static> {
         self
     }
+}
+
+/// RFC 7507 section 3: "If TLS_FALLBACK_SCSV appears in ClientHello.cipher_suites and the highest
+/// protocol version supported by the server is higher than the version indicated in
+/// ClientHello.client_version, the server MUST respond with a fatal inappropriate_fallback alert".
+/// The client's highest version is TLS 1.3 only through supported_versions (RFC 8446 4.2.1);
+/// without it, its legacy_version (capped at TLS 1.2). Checked first, before any other refusal of
+/// the hello (a missing signature_algorithms, an older version), so a downgraded client learns it
+/// was downgraded (TLSfuzzer test-fallback-scsv, whose fallback hellos carry no extensions).
+pub(super) fn refuse_inappropriate_fallback(
+    config: &ServerConfig,
+    client_hello: &ClientHelloPayload,
+    cx: &mut ServerContext<'_>,
+) -> Result<(), Error> {
+    if !client_hello
+        .cipher_suites
+        .contains(&CipherSuite::TLS_FALLBACK_SCSV)
+    {
+        return Ok(());
+    }
+    let client = match &client_hello.supported_versions {
+        Some(versions) if versions.tls13 => 4,
+        Some(versions) if versions.tls12 => 3,
+        Some(_) => 0,
+        None => match u16::from(client_hello.client_version) {
+            v if v >= u16::from(ProtocolVersion::TLSv1_2) => 3,
+            v => v.saturating_sub(0x0300).min(2),
+        },
+    };
+    let server = if config.supports_version(ProtocolVersion::TLSv1_3, cx.common.protocol) {
+        4
+    } else if config.supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol) {
+        3
+    } else {
+        0
+    };
+    if server > client {
+        return Err(cx.common.send_fatal_alert(
+            AlertDescription::InappropriateFallback,
+            PeerMisbehaved::InappropriateFallback,
+        ));
+    }
+    Ok(())
 }
 
 /// Configuration-independent validation of a `ClientHello` message.
