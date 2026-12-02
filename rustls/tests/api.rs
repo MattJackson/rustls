@@ -10256,3 +10256,59 @@ fn server_answers_a_first_handshake_message_that_is_not_a_client_hello_with_unex
         );
     }
 }
+
+#[cfg(feature = "tls12")]
+fn tls12_server_awaiting_client_certificate() -> ServerConnection {
+    let provider = provider::default_provider();
+    let config = make_server_config_with_mandatory_client_auth(KeyType::Rsa2048, &provider);
+    let mut server = ServerConnection::new(Arc::new(config)).unwrap();
+    server
+        .read_tls(&mut tls12_client_hello(false).as_slice())
+        .unwrap();
+    server.process_new_packets().unwrap();
+    let mut flight = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut flight).unwrap();
+    }
+    assert!(!flight.is_empty());
+    server
+}
+
+/// A TLS 1.2 client Certificate message whose certificate_list holds `entries`, each u24-framed.
+#[cfg(feature = "tls12")]
+fn tls12_client_certificate(entries: &[&[u8]]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for entry in entries {
+        list.extend(encoding::len_u24(entry.to_vec()));
+    }
+    encoding::message_framing(
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        encoding::handshake_framing(HandshakeType::Certificate, encoding::len_u24(list)),
+    )
+}
+
+#[cfg(feature = "tls12")]
+#[test]
+fn server_refuses_a_client_certificate_list_with_an_empty_entry() {
+    // RFC 5246 7.4.2 (opaque ASN.1Cert<1..2^24-1>) and RFC 8446 4.4.2 (cert_data<1..2^24-1>): a
+    // zero-length certificate is a field out of its specified range, a fatal decode_error (RFC 8446
+    // 6.2), not a certificate to verify (TLSfuzzer test-certificate-malformed "sanity - empty
+    // client cert", "Correct cert followed by an empty one").
+    let empty: &[u8] = &[];
+    let cases: [&[&[u8]]; 2] = [&[empty], &[&[0x30, 0x00], empty]];
+    for entries in cases {
+        let mut server = tls12_server_awaiting_client_certificate();
+        server
+            .read_tls(&mut tls12_client_certificate(entries).as_slice())
+            .unwrap();
+        assert!(server.process_new_packets().is_err());
+        let mut alert = Vec::new();
+        server.write_tls(&mut alert).unwrap();
+        assert_eq!(
+            alert,
+            build_alert(AlertLevel::Fatal, AlertDescription::DecodeError, &[]),
+            "{entries:?}"
+        );
+    }
+}
