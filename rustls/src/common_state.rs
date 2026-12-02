@@ -60,6 +60,12 @@ pub struct CommonState {
     output_fault: Option<WriteTrackingFault>,
     pub(crate) application_data_sent: bool,
     queued_key_update_message: Option<OutputBuffer>,
+    /// A KeyUpdate answering the peer's update_requested was queued, and no application data has
+    /// been sent since: it answers every further update_requested received before our next
+    /// application data record (RFC 8446 4.6.3 asks one KeyUpdate "prior to sending its next
+    /// Application Data record"; PM ruling c5a; TLSfuzzer test-tls13-keyupdate --coalescing). A
+    /// connection that sends the answer as soon as it reads the request still answers once.
+    key_update_answered: bool,
 
     /// Protocol whose key schedule should be used. Unused for TLS < 1.3.
     pub(crate) protocol: Protocol,
@@ -216,6 +222,7 @@ impl CommonState {
             output_fault: None,
             application_data_sent: false,
             queued_key_update_message: None,
+            key_update_answered: false,
             protocol: Protocol::Tcp,
             quic: quic::Quic::default(),
             enable_secret_extraction: false,
@@ -443,7 +450,9 @@ impl CommonState {
                 payload,
             );
 
-        Ok(self.write_fragments(outgoing_tls, fragments))
+        let written = self.write_fragments(outgoing_tls, fragments);
+        self.key_update_answered = false;
+        Ok(written)
     }
 
     // Changing the keys must not span any fragmented handshake
@@ -1138,7 +1147,11 @@ impl CommonState {
 
         match key_update_request {
             KeyUpdateRequest::UpdateNotRequested => Ok(false),
-            KeyUpdateRequest::UpdateRequested => Ok(self.queued_key_update_message.is_none()),
+            KeyUpdateRequest::UpdateRequested => {
+                let answer = !self.key_update_answered;
+                self.key_update_answered = true;
+                Ok(answer)
+            }
             _ => Err(self.send_fatal_alert(
                 AlertDescription::IllegalParameter,
                 InvalidMessage::InvalidKeyUpdate,
@@ -1215,6 +1228,9 @@ impl CommonState {
         self.perhaps_write_key_update();
         let written = self.send_plain(payload, Limit::Yes, sendable_plaintext);
         self.application_data_sent |= written > 0;
+        if written > 0 {
+            self.key_update_answered = false;
+        }
         written
     }
 
