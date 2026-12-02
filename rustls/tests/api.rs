@@ -10164,3 +10164,107 @@ fn tls12_server_hello_answers_ec_point_formats_for_an_ecdhe_suite() {
     // ...and only then: it is a response, never unsolicited (RFC 8446 4.2, RFC 5246 7.4.1.4).
     assert!(!tls12_server_hello_extension_types(false).contains(&point_formats));
 }
+
+/// A TLS 1.3 ClientHello (TLS13_AES_128_GCM_SHA256, RSA-PSS) with supported_groups `groups` and a
+/// key_share holding the encoded `KeyShareEntry`s in `shares`; each extension is left out if `None`.
+fn tls13_hello_with_groups_and_shares(
+    groups: Option<&[NamedGroup]>,
+    shares: Option<&[Vec<u8>]>,
+) -> Vec<u8> {
+    let mut extensions = vec![
+        encoding::Extension {
+            typ: ExtensionType::SignatureAlgorithms,
+            body: encoding::len_u16(
+                SignatureScheme::RSA_PSS_SHA256
+                    .to_array()
+                    .to_vec(),
+            ),
+        },
+        encoding::Extension::new_versions(),
+    ];
+    if let Some(groups) = groups {
+        let mut list = Vec::new();
+        for group in groups {
+            list.extend_from_slice(&group.to_array());
+        }
+        extensions.push(encoding::Extension {
+            typ: ExtensionType::EllipticCurves,
+            body: encoding::len_u16(list),
+        });
+    }
+    if let Some(shares) = shares {
+        extensions.push(encoding::Extension {
+            typ: ExtensionType::KeyShare,
+            body: encoding::len_u16(shares.concat()),
+        });
+    }
+    encoding::message_framing(
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        encoding::client_hello(
+            ProtocolVersion::TLSv1_2,
+            &[0u8; 32],
+            &[0],
+            vec![CipherSuite::TLS13_AES_128_GCM_SHA256],
+            extensions,
+        ),
+    )
+}
+
+/// An encoded `KeyShareEntry`: `group` and `key_exchange`.
+fn key_share_entry(group: NamedGroup, key_exchange: &[u8]) -> Vec<u8> {
+    let mut entry = group.to_array().to_vec();
+    entry.extend_from_slice(&encoding::len_u16(key_exchange.to_vec()));
+    entry
+}
+
+/// The encoded secp256r1 `KeyShareEntry` (a valid point) that the encoding helpers use.
+fn p256_key_share_entry() -> Vec<u8> {
+    encoding::Extension::new_dummy_key_share().body[2..].to_vec()
+}
+
+#[test]
+fn server_takes_a_tls13_hello_with_both_supported_groups_and_key_share() {
+    // The control for the missing_extension refusals below.
+    let provider = provider::default_provider();
+    let (_, mut server) = make_pair(KeyType::Rsa2048, &provider);
+    server
+        .read_tls(
+            &mut tls13_hello_with_groups_and_shares(
+                Some(&[NamedGroup::secp256r1]),
+                Some(&[p256_key_share_entry()]),
+            )
+            .as_slice(),
+        )
+        .unwrap();
+    server.process_new_packets().unwrap();
+    assert!(server.wants_write());
+}
+
+#[test]
+fn server_refuses_supported_groups_without_key_share_with_missing_extension() {
+    // RFC 8446 9.2: a ClientHello with supported_groups MUST also contain key_share, and vice
+    // versa; a server receiving one that does not MUST abort with missing_extension (TLSfuzzer
+    // test-tls13-keyshare-omitted "key_share extension omitted").
+    let out = server_refusal_of(tls13_hello_with_groups_and_shares(
+        Some(&[NamedGroup::secp256r1]),
+        None,
+    ));
+    assert_eq!(
+        out,
+        build_alert(AlertLevel::Fatal, AlertDescription::MissingExtension, &[])
+    );
+}
+
+#[test]
+fn server_refuses_key_share_without_supported_groups_with_missing_extension() {
+    // RFC 8446 9.2, the "vice versa" half: key_share without supported_groups.
+    let out = server_refusal_of(tls13_hello_with_groups_and_shares(
+        None,
+        Some(&[p256_key_share_entry()]),
+    ));
+    assert_eq!(
+        out,
+        build_alert(AlertLevel::Fatal, AlertDescription::MissingExtension, &[])
+    );
+}
