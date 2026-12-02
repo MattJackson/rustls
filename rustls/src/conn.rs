@@ -1216,6 +1216,24 @@ impl<Data> ConnectionCore<Data> {
                     return Err(self.handle_deframe_error(Error::PeerSentOversizedRecord, state));
                 }
 
+                // "The outer opaque_type field of a TLSCiphertext record is always set to the
+                // value 23 (application_data)" (RFC 8446 section 5.2), so once the peer's records
+                // are protected a plaintext handshake record is an unexpected record type, a
+                // fatal unexpected_message (RFC 8446 section 5), not a record that failed to
+                // decrypt.
+                if version_is_tls13
+                    && message.typ == ContentType::Handshake
+                    && self
+                        .common_state
+                        .record_layer
+                        .is_decrypting()
+                {
+                    return Err(self.handle_deframe_error(
+                        PeerMisbehaved::UnprotectedHandshakeRecord.into(),
+                        state,
+                    ));
+                }
+
                 let message = match self
                     .common_state
                     .record_layer
@@ -1346,7 +1364,8 @@ impl<Data> ConnectionCore<Data> {
                 PeerMisbehaved::IllegalTlsInnerPlaintext
                 | PeerMisbehaved::MessageInterleavedWithHandshakeMessage
                 | PeerMisbehaved::RejectedEarlyDataInterleavedWithHandshakeMessage
-                | PeerMisbehaved::TooManyEmptyFragments,
+                | PeerMisbehaved::TooManyEmptyFragments
+                | PeerMisbehaved::UnprotectedHandshakeRecord,
             ) => {
                 if self.common_state.is_quic() {
                     self.common_state.quic.alert = Some(AlertDescription::UnexpectedMessage);

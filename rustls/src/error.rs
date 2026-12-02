@@ -329,6 +329,9 @@ pub enum PeerMisbehaved {
     MalformedChangeCipherSpec,
     /// An Alert record with no alert in it (RFC 8446 section 5.1).
     EmptyAlert,
+    /// A TLS 1.3 handshake record arrived unprotected after the record layer started decrypting
+    /// (RFC 8446 section 5.2: protected records always have outer type application_data).
+    UnprotectedHandshakeRecord,
 }
 
 impl From<PeerMisbehaved> for Error {
