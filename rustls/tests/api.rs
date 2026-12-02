@@ -10101,3 +10101,66 @@ fn second_client_hello_after_a_retry_may_follow_its_own_change_cipher_spec() {
         .unwrap();
     server.process_new_packets().unwrap();
 }
+
+/// The extension types of the TLS 1.2 ServerHello a fresh server answers `point_formats` with: a
+/// TLS 1.2 ECDHE ClientHello that carries an ec_point_formats extension when `point_formats`.
+#[cfg(feature = "tls12")]
+fn tls12_server_hello_extension_types(point_formats: bool) -> Vec<u16> {
+    let mut extensions = vec![
+        encoding::Extension::new_kx_groups(),
+        encoding::Extension::new_sig_algs(),
+    ];
+    if point_formats {
+        extensions.push(encoding::Extension {
+            typ: ExtensionType::ECPointFormats,
+            body: vec![0x01, 0x00],
+        });
+    }
+    let hello = encoding::message_framing(
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        encoding::client_hello(
+            ProtocolVersion::TLSv1_2,
+            &[0u8; 32],
+            &[0],
+            vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
+            extensions,
+        ),
+    );
+    let provider = provider::default_provider();
+    let (_, mut server) = make_pair(KeyType::Rsa2048, &provider);
+    server
+        .read_tls(&mut hello.as_slice())
+        .unwrap();
+    server.process_new_packets().unwrap();
+    let mut out = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut out).unwrap();
+    }
+
+    // record header (5), handshake header (4), version (2), random (32), session id, suite (2),
+    // compression (1), then the extensions block.
+    assert_eq!(out[5], u8::from(HandshakeType::ServerHello));
+    let mut at = 5 + 4 + 2 + 32;
+    at += 1 + out[at] as usize + 2 + 1;
+    let end = at + 2 + u16::from_be_bytes([out[at], out[at + 1]]) as usize;
+    at += 2;
+    let mut types = Vec::new();
+    while at < end {
+        types.push(u16::from_be_bytes([out[at], out[at + 1]]));
+        at += 4 + u16::from_be_bytes([out[at + 2], out[at + 3]]) as usize;
+    }
+    types
+}
+
+#[cfg(feature = "tls12")]
+#[test]
+fn tls12_server_hello_answers_ec_point_formats_for_an_ecdhe_suite() {
+    // RFC 8422 section 5.2: a server that selects an ECC cipher suite in response to a
+    // ClientHello carrying ec_point_formats appends that extension to its ServerHello
+    // (TLSfuzzer test-ecdhe-rsa-key-exchange-with-bad-messages expects it in every case).
+    let point_formats = u16::from(ExtensionType::ECPointFormats);
+    assert!(tls12_server_hello_extension_types(true).contains(&point_formats));
+    // ...and only then: it is a response, never unsolicited (RFC 8446 4.2, RFC 5246 7.4.1.4).
+    assert!(!tls12_server_hello_extension_types(false).contains(&point_formats));
+}
