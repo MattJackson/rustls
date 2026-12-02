@@ -5,6 +5,8 @@ use core::ops::Range;
 use std::io;
 
 #[cfg(feature = "std")]
+use super::handshake::MAX_JOINED_HANDSHAKE_LEN;
+#[cfg(feature = "std")]
 use crate::msgs::message::MAX_WIRE_SIZE;
 
 /// Conversion from a slice within a larger buffer into
@@ -193,6 +195,16 @@ impl DeframerVecBuffer {
         }
     }
 
+    /// Remove `range` from the middle of the filled part of the buffer, moving what follows it
+    /// down to close the gap.
+    #[cfg(feature = "std")]
+    pub(crate) fn remove(&mut self, range: Range<usize>) {
+        debug_assert!(range.start <= range.end && range.end <= self.used);
+        self.buf
+            .copy_within(range.end..self.used, range.start);
+        self.used -= range.len();
+    }
+
     pub(crate) fn filled_mut(&mut self) -> &mut [u8] {
         &mut self.buf[..self.used]
     }
@@ -221,22 +233,22 @@ impl DeframerVecBuffer {
 
     /// Resize the internal `buf` if necessary for reading more bytes.
     fn prepare_read(&mut self, is_joining_hs: bool) -> Result<(), &'static str> {
-        /// TLS allows for handshake messages of up to 16MB.  We
-        /// restrict that to 64KB to limit potential for denial-of-
-        /// service.
-        const MAX_HANDSHAKE_SIZE: u32 = 0xffff;
-
         const READ_SIZE: usize = 4096;
 
-        // We allow a maximum of 64k of buffered data for handshake messages only. Enforce this
-        // by varying the maximum allowed buffer size here based on whether a prefix of a
-        // handshake payload is currently being buffered. Given that the first read of such a
-        // payload will only ever be 4k bytes, the next time we come around here we allow a
-        // larger buffer size. Once the large message and any following handshake messages in
-        // the same flight have been consumed, `pop()` will call `discard()` to reset `used`.
-        // At this point, the buffer resizing logic below should reduce the buffer size.
+        // We allow a larger buffer for handshake messages only. Enforce this by varying the
+        // maximum allowed buffer size here based on whether a prefix of a handshake payload is
+        // currently being buffered. Given that the first read of such a payload will only ever
+        // be 4k bytes, the next time we come around here we allow a larger buffer size. Once
+        // the large message and any following handshake messages in the same flight have been
+        // consumed, `pop()` will call `discard()` to reset `used`. At this point, the buffer
+        // resizing logic below should reduce the buffer size.
+        //
+        // The size cap itself is on the handshake message (see `HandshakeDeframer::coalesce()`),
+        // never on the record framing around it: the framing of records already joined is
+        // removed before each read (`HandshakeDeframer::dead_tail()`), so the buffer holds the
+        // largest acceptable message plus at most one record not yet processed.
         let allow_max = match is_joining_hs {
-            true => MAX_HANDSHAKE_SIZE as usize,
+            true => MAX_JOINED_HANDSHAKE_LEN + MAX_WIRE_SIZE,
             false => MAX_WIRE_SIZE,
         };
 

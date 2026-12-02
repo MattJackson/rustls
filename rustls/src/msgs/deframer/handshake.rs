@@ -99,6 +99,25 @@ impl HandshakeDeframer {
         !self.is_active()
     }
 
+    /// The record framing left behind the joined handshake payload.
+    ///
+    /// `coalesce()` moves each fragment's payload down against the one before it, so the
+    /// buffer between the end of the last span and `outer_discard` holds only the framing of
+    /// records already joined (headers, explicit nonces, tags, padding). Removing it keeps the
+    /// buffered size of a message in progress proportional to its payload, however finely the
+    /// peer fragments it.
+    #[cfg(feature = "std")]
+    pub(crate) fn dead_tail(&self) -> Option<Range<usize>> {
+        let end = self.spans.last()?.bounds.end;
+        (end < self.outer_discard).then_some(end..self.outer_discard)
+    }
+
+    /// The caller removed `dead_tail()` (of `len` bytes) from the buffer.
+    #[cfg(feature = "std")]
+    pub(crate) fn dead_tail_removed(&mut self, len: usize) {
+        self.outer_discard -= len;
+    }
+
     /// Iterate over the complete messages.
     pub(crate) fn iter<'a, 'b>(&'a mut self, containing_buffer: &'b [u8]) -> HandshakeIter<'a, 'b> {
         HandshakeIter {
@@ -169,12 +188,12 @@ impl HandshakeDeframer {
             self.coalesce_one(i, Coalescer::new(containing_buffer));
         }
 
-        // check resulting spans pass our imposed length limit
-        match self
-            .spans
-            .iter()
-            .any(|span| span.size.unwrap_or_default() > MAX_HANDSHAKE_SIZE)
-        {
+        // check resulting spans pass our imposed length limit, which depends on the
+        // message type (the first header byte, present whenever `size` is known)
+        match self.spans.iter().any(|span| {
+            span.size
+                .is_some_and(|size| size > max_handshake_size(containing_buffer[span.bounds.start]))
+        }) {
             true => Err(InvalidMessage::HandshakePayloadTooLarge),
             false => Ok(()),
         }
@@ -374,6 +393,24 @@ const HANDSHAKE_HEADER_LEN: usize = 1 + 3;
 /// restrict that to 64KB to limit potential for denial-of-
 /// service.
 const MAX_HANDSHAKE_SIZE: usize = 0xffff;
+
+/// The largest well-formed ClientHello body: version (2), random (32), session_id (1 + 32),
+/// cipher_suites (2 + 0xfffe), compression_methods (1 + 0xff) and extensions (2 + 0xffff)
+/// (RFC 5246 7.4.1.2, RFC 8446 4.1.2). Any hello within this bound is decoded rather than
+/// refused for its size; one beyond it cannot be well-formed (a decode_error).
+const MAX_CLIENT_HELLO_SIZE: usize = 2 + 32 + 1 + 32 + 2 + 0xfffe + 1 + 0xff + 2 + 0xffff;
+
+/// The largest handshake message body accepted for the handshake type `typ`.
+fn max_handshake_size(typ: u8) -> usize {
+    match typ {
+        1 => MAX_CLIENT_HELLO_SIZE,
+        _ => MAX_HANDSHAKE_SIZE,
+    }
+}
+
+/// The largest handshake message, header included, that may be buffered while being joined.
+#[cfg(feature = "std")]
+pub(crate) const MAX_JOINED_HANDSHAKE_LEN: usize = HANDSHAKE_HEADER_LEN + MAX_CLIENT_HELLO_SIZE;
 
 #[cfg(test)]
 mod tests {

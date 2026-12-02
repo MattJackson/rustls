@@ -861,6 +861,17 @@ impl<Data> ConnectionCommon<Data> {
             return Ok(0);
         }
 
+        // A handshake message being joined is capped on its own size, not on the record framing
+        // of the fragments it arrived in: drop the framing of records already joined before
+        // reading more.
+        if let Some(dead) = self.core.hs_deframer.dead_tail() {
+            let len = dead.len();
+            self.deframer_buffer.remove(dead);
+            self.core
+                .hs_deframer
+                .dead_tail_removed(len);
+        }
+
         let res = self
             .deframer_buffer
             .read(rd, self.core.hs_deframer.is_active());
@@ -1268,6 +1279,15 @@ impl<Data> ConnectionCore<Data> {
                 break (plaintext, iter.bytes_consumed());
             };
 
+            // "The length (in bytes) of the following TLSPlaintext.fragment. The length MUST NOT
+            // exceed 2^14 bytes. An endpoint that receives a record that exceeds this length MUST
+            // terminate the connection with a "record_overflow" alert" (RFC 8446 section 5.1,
+            // RFC 5246 section 6.2.1). Decryption already holds protected records to this; this
+            // holds the plaintext records (and CCS) the record layer passes through unchanged.
+            if message.payload.len() > MAX_FRAGMENT_LEN {
+                return Err(self.handle_deframe_error(Error::PeerSentOversizedRecord, state));
+            }
+
             if !self.hs_deframer.is_aligned() && message.typ != ContentType::Handshake {
                 // "Handshake messages MUST NOT be interleaved with other record
                 // types.  That is, if a handshake message is split over two or more
@@ -1316,7 +1336,11 @@ impl<Data> ConnectionCore<Data> {
             let message = unborrowed.reborrow(&Delocator::new(buffer));
             self.hs_deframer
                 .input_message(message, &locator, buffer_progress.processed());
-            self.hs_deframer.coalesce(buffer)?;
+            // A handshake message over the size cap is refused with a fatal alert (decode_error
+            // for a ClientHello longer than any well-formed one), never a bare close.
+            if let Err(err) = self.hs_deframer.coalesce(buffer) {
+                return Err(self.handle_deframe_error(err.into(), state));
+            }
 
             self.common_state.aligned_handshake = self.hs_deframer.is_aligned();
 
