@@ -419,6 +419,31 @@ impl ExpectClientHello {
             ));
         }
 
+        if version == ProtocolVersion::TLSv1_3 {
+            // RFC 8446 section 9.2: "If containing a "supported_groups" extension, it MUST also
+            // contain a "key_share" extension, and vice versa. [...] Servers receiving a
+            // ClientHello which does not conform to these requirements MUST abort the handshake
+            // with a "missing_extension" alert." (Neither present stays handshake_failure.)
+            match (
+                client_hello.named_groups.is_some(),
+                client_hello.key_shares.is_some(),
+            ) {
+                (true, false) => {
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::MissingExtension,
+                        PeerIncompatible::KeyShareExtensionRequired,
+                    ));
+                }
+                (false, true) => {
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::MissingExtension,
+                        PeerIncompatible::NamedGroupsExtensionRequired,
+                    ));
+                }
+                _ => {}
+            }
+        }
+
         cx.common.negotiated_version = Some(version);
 
         // We communicate to the upper layer what kind of key they should choose
