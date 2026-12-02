@@ -1127,7 +1127,31 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
         let mut sub = r.sub(len)?;
 
         while sub.any_left() {
-            let typ = out.read_one(&mut sub, |unknown| checker.check(unknown))?;
+            let typ = ExtensionType::read(&mut sub)?;
+            let len = usize::from(u16::read(&mut sub)?);
+            let mut body = sub.sub(len)?;
+            let handled = match out.read_extension_body(typ, &mut body) {
+                Ok(handled) => handled,
+                // A rustls server implements no Encrypted Client Hello, so these extensions are
+                // unrecognized to it and "MUST [be ignored]" (RFC 8446 section 4.2), whatever
+                // their bodies; ClientExtensions is only ever decoded by a server.
+                Err(error)
+                    if !matches!(error, InvalidMessage::DuplicateExtension(_))
+                        && matches!(
+                            typ,
+                            ExtensionType::EncryptedClientHello
+                                | ExtensionType::EncryptedClientHelloOuterExtensions
+                        ) =>
+                {
+                    body.rest();
+                    false
+                }
+                Err(error) => return Err(error),
+            };
+            match handled {
+                true => body.expect_empty("ClientExtensions")?,
+                false => checker.check(typ)?,
+            }
 
             // PreSharedKey offer must come last
             if typ == ExtensionType::PreSharedKey && sub.any_left() {
