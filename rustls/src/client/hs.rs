@@ -23,7 +23,7 @@ use crate::crypto::{ActiveKeyExchange, KeyExchangeAlgorithm};
 use crate::enums::{
     AlertDescription, CertificateType, CipherSuite, ContentType, HandshakeType, ProtocolVersion,
 };
-use crate::error::{Error, PeerIncompatible, PeerMisbehaved};
+use crate::error::{Error, InvalidMessage, PeerIncompatible, PeerMisbehaved};
 use crate::hash_hs::HandshakeHashBuffer;
 use crate::log::{debug, trace};
 use crate::msgs::base::Payload;
@@ -691,6 +691,19 @@ impl State<ClientConnectionData> for ExpectServerHello {
         let server_hello =
             require_handshake_msg!(m, HandshakeType::ServerHello, HandshakePayload::ServerHello)?;
         trace!("We got ServerHello {server_hello:#?}");
+
+        // `KeyShareEntry` decodes an empty key_exchange (a server must answer one with
+        // illegal_parameter); a client keeps refusing it as undecodable, as it always did.
+        if server_hello
+            .key_share
+            .as_ref()
+            .is_some_and(|share| share.payload.0.is_empty())
+        {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::DecodeError,
+                InvalidMessage::IllegalEmptyValue,
+            ));
+        }
 
         use crate::ProtocolVersion::{TLSv1_2, TLSv1_3};
         let config = &self.input.config;

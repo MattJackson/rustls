@@ -14,7 +14,7 @@ use crate::enums::{
     AlertDescription, CertificateType, CipherSuite, HandshakeType, ProtocolVersion,
     SignatureAlgorithm, SignatureScheme,
 };
-use crate::error::{Error, PeerIncompatible, PeerMisbehaved};
+use crate::error::{Error, InvalidMessage, PeerIncompatible, PeerMisbehaved};
 use crate::hash_hs::{HandshakeHash, HandshakeHashBuffer};
 use crate::log::{debug, trace};
 use crate::msgs::codec::Reader;
@@ -402,6 +402,31 @@ impl ExpectClientHello {
         } else {
             ProtocolVersion::TLSv1_2
         };
+
+        // RFC 8446 section 4.2.8: `opaque key_exchange<1..2^16-1>` holds the share's public value.
+        // In TLS 1.3 an empty one is not a valid public value for any group: illegal_parameter,
+        // whether or not it is the share we would use. A TLS 1.2 hello ignores key_share, so it
+        // keeps the decode_error an empty value always drew.
+        if client_hello
+            .key_shares
+            .as_deref()
+            .is_some_and(|shares| {
+                shares
+                    .iter()
+                    .any(|share| share.payload.0.is_empty())
+            })
+        {
+            return Err(match version {
+                ProtocolVersion::TLSv1_3 => cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::InvalidKeyShare,
+                ),
+                _ => cx.common.send_fatal_alert(
+                    AlertDescription::DecodeError,
+                    InvalidMessage::IllegalEmptyValue,
+                ),
+            });
+        }
 
         // RFC 7507 section 3: "If TLS_FALLBACK_SCSV appears in ClientHello.cipher_suites and the highest
         // protocol version supported by the server is higher than the version indicated in
