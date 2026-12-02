@@ -1357,6 +1357,14 @@ impl<Data> ConnectionCore<Data> {
 
     fn handle_deframe_error(&mut self, error: Error, state: Option<&dyn State<Data>>) -> Error {
         match error {
+            // A record header whose length is over every record limit (2^14 + 2048) is a
+            // record_overflow (RFC 5246 6.2.3, RFC 8446 5.1/5.2), not a decode_error.
+            error @ Error::InvalidMessage(InvalidMessage::MessageTooLarge)
+                if !self.common_state.is_quic() =>
+            {
+                self.common_state
+                    .send_fatal_alert(AlertDescription::RecordOverflow, error)
+            }
             error @ Error::InvalidMessage(_) => {
                 if self.common_state.is_quic() {
                     self.common_state.quic.alert = Some(AlertDescription::DecodeError);
