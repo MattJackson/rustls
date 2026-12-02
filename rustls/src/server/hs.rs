@@ -17,6 +17,7 @@ use crate::enums::{
 use crate::error::{Error, PeerIncompatible, PeerMisbehaved};
 use crate::hash_hs::{HandshakeHash, HandshakeHashBuffer};
 use crate::log::{debug, trace};
+use crate::msgs::codec::Reader;
 use crate::msgs::enums::{Compression, ExtensionType, NamedGroup};
 #[cfg(feature = "tls12")]
 use crate::msgs::handshake::SessionId;
@@ -349,6 +350,15 @@ impl ExpectClientHello {
         m: &Message<'_>,
         cx: &mut ServerContext<'_>,
     ) -> NextStateOrError<'static> {
+        // RFC 8446 appendix D.5: "Any endpoint receiving a Hello message with ClientHello.legacy_version
+        // ... set to 0x0300 or less MUST abort the handshake with a protocol_version alert."
+        if u16::from(client_hello.client_version) <= u16::from(ProtocolVersion::SSLv3) {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::ProtocolVersion,
+                PeerMisbehaved::IllegalLegacyVersion,
+            ));
+        }
+
         let tls13_enabled = self
             .config
             .supports_version(ProtocolVersion::TLSv1_3, cx.common.protocol);
@@ -678,6 +688,57 @@ impl ExpectClientHello {
 pub(super) struct PreviousClientHello {
     pub(super) offered_psk: bool,
     pub(super) suite: CipherSuite,
+    /// [`extension_order_digest`] of the first ClientHello.
+    pub(super) extension_order: Option<u64>,
+}
+
+/// A digest (FNV-1a) of a ClientHello's extension types in wire order, leaving out the ones RFC 8446
+/// section 4.1.2 lets the ClientHello after a HelloRetryRequest add, drop or change: padding,
+/// pre_shared_key, early_data and cookie. Two ClientHellos of one handshake must agree on it.
+/// `None` if `m` is not an encoded ClientHello. Allocation-free.
+pub(super) fn extension_order_digest(m: &Message<'_>) -> Option<u64> {
+    fn u16_at(bytes: &[u8]) -> Option<u16> {
+        Some(u16::from_be_bytes([*bytes.first()?, *bytes.get(1)?]))
+    }
+
+    let MessagePayload::Handshake { encoded, .. } = &m.payload else {
+        return None;
+    };
+    let mut r = Reader::init(encoded.bytes());
+    // handshake type and length, legacy_version, random
+    r.take(4 + 2 + 32)?;
+    let session_id = usize::from(*r.take(1)?.first()?);
+    r.take(session_id)?;
+    let suites = usize::from(u16_at(r.take(2)?)?);
+    r.take(suites)?;
+    let compressions = usize::from(*r.take(1)?.first()?);
+    r.take(compressions)?;
+
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    if !r.any_left() {
+        return Some(digest);
+    }
+    let extensions = usize::from(u16_at(r.take(2)?)?);
+    let mut r = Reader::init(r.take(extensions)?);
+    while r.any_left() {
+        let typ = u16_at(r.take(2)?)?;
+        let len = usize::from(u16_at(r.take(2)?)?);
+        r.take(len)?;
+        if [
+            ExtensionType::Padding,
+            ExtensionType::PreSharedKey,
+            ExtensionType::EarlyData,
+            ExtensionType::Cookie,
+        ]
+        .contains(&ExtensionType::from(typ))
+        {
+            continue;
+        }
+        for byte in typ.to_be_bytes() {
+            digest = (digest ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Some(digest)
 }
 
 impl State<ServerConnectionData> for ExpectClientHello {
