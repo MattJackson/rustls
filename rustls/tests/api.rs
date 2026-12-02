@@ -7240,6 +7240,41 @@ fn server_refuses_a_tls12_fallback_when_it_speaks_tls13() {
     );
 }
 
+#[test]
+fn server_refuses_a_fallback_before_any_other_refusal_of_the_hello() {
+    // RFC 7507 section 3 binds whatever else the hello lacks: TLSfuzzer test-fallback-scsv's
+    // fallback hellos carry no extensions (no signature_algorithms) and CBC suites only, at
+    // legacy_version TLS 1.2, TLS 1.1 and 0x0304; each is inappropriate_fallback, never the
+    // handshake_failure or protocol_version the hello would otherwise draw.
+    for version in [0x0303u16, 0x0302, 0x0304] {
+        let hello = encoding::message_framing(
+            ContentType::Handshake,
+            ProtocolVersion::TLSv1_2,
+            encoding::client_hello(
+                ProtocolVersion::from(version),
+                &[0u8; 32],
+                &[0],
+                vec![
+                    CipherSuite::from(0x002f), // TLS_RSA_WITH_AES_128_CBC_SHA
+                    CipherSuite::from(0x00ff), // TLS_EMPTY_RENEGOTIATION_INFO_SCSV
+                    CipherSuite::TLS13_AES_128_GCM_SHA256,
+                    CipherSuite::from(0x5600), // TLS_FALLBACK_SCSV
+                ],
+                vec![],
+            ),
+        );
+        assert_eq!(
+            server_refusal_of(hello),
+            build_alert(
+                AlertLevel::Fatal,
+                AlertDescription::InappropriateFallback,
+                &[]
+            ),
+            "legacy_version {version:04x}"
+        );
+    }
+}
+
 #[cfg(feature = "tls12")]
 #[test]
 fn server_takes_a_tls12_hello_without_fallback_scsv_or_when_tls12_is_its_highest() {
@@ -10165,9 +10200,37 @@ fn tls12_server_hello_answers_ec_point_formats_for_an_ecdhe_suite() {
     assert!(!tls12_server_hello_extension_types(false).contains(&point_formats));
 }
 
-/// A TLS 1.3 ClientHello (TLS13_AES_128_GCM_SHA256, RSA-PSS) with supported_groups `groups` and a
-/// key_share holding the encoded `KeyShareEntry`s in `shares`; each extension is left out if `None`.
+/// A TLS 1.3 ClientHello (TLS13_AES_128_GCM_SHA256, RSA-PSS) offering TLS 1.3 and TLS 1.2, with
+/// supported_groups `groups` and a key_share holding the encoded `KeyShareEntry`s in `shares`; each
+/// extension is left out if `None`.
 fn tls13_hello_with_groups_and_shares(
+    groups: Option<&[NamedGroup]>,
+    shares: Option<&[Vec<u8>]>,
+) -> Vec<u8> {
+    hello_with_versions_groups_and_shares(encoding::Extension::new_versions(), groups, shares)
+}
+
+/// As [`tls13_hello_with_groups_and_shares`], offering TLS 1.3 only.
+fn tls13_only_hello_with_groups_and_shares(
+    groups: Option<&[NamedGroup]>,
+    shares: Option<&[Vec<u8>]>,
+) -> Vec<u8> {
+    hello_with_versions_groups_and_shares(
+        encoding::Extension {
+            typ: ExtensionType::SupportedVersions,
+            body: encoding::len_u8(
+                ProtocolVersion::TLSv1_3
+                    .to_array()
+                    .to_vec(),
+            ),
+        },
+        groups,
+        shares,
+    )
+}
+
+fn hello_with_versions_groups_and_shares(
+    versions: encoding::Extension,
     groups: Option<&[NamedGroup]>,
     shares: Option<&[Vec<u8>]>,
 ) -> Vec<u8> {
@@ -10180,7 +10243,7 @@ fn tls13_hello_with_groups_and_shares(
                     .to_vec(),
             ),
         },
-        encoding::Extension::new_versions(),
+        versions,
     ];
     if let Some(groups) = groups {
         let mut list = Vec::new();
@@ -10587,7 +10650,8 @@ fn server_refuses_a_tls13_hello_offering_an_obsolete_group_with_illegal_paramete
     // RFC 8446 4.2.7: obsolete_RESERVED values "are used in previous versions of TLS and MUST NOT
     // be offered or negotiated by TLS 1.3 implementations". A TLS 1.3 ClientHello listing one,
     // alone or beside a usable group, in supported_groups or key_share, is refused with
-    // illegal_parameter (TLSfuzzer test-tls13-obsolete-curves without --relaxed; today a
+    // illegal_parameter when the hello offers TLS 1.3 only (TLSfuzzer test-tls13-obsolete-curves
+    // without --relaxed, whose hellos offer TLS 1.3 alone; before the refusal a
     // ServerHello, a HelloRetryRequest or handshake_failure).
     for obsolete in obsolete_tls13_groups() {
         let obsolete_share = key_share_entry(obsolete, &[4; 65]);
@@ -10619,7 +10683,7 @@ fn server_refuses_a_tls13_hello_offering_an_obsolete_group_with_illegal_paramete
                 vec![obsolete_share.clone()],
             ),
         ] {
-            let out = server_refusal_of(tls13_hello_with_groups_and_shares(
+            let out = server_refusal_of(tls13_only_hello_with_groups_and_shares(
                 Some(&groups),
                 Some(&shares),
             ));
@@ -10657,6 +10721,42 @@ fn server_takes_tls13_hellos_offering_only_current_groups() {
         server.process_new_packets().unwrap();
         assert!(server.wants_write(), "{groups:?}");
     }
+}
+
+#[test]
+fn server_skips_obsolete_groups_in_a_hello_that_also_offers_tls12() {
+    // A hello offering TLS 1.3 and TLS 1.2 may list obsolete_RESERVED groups for TLS 1.2: in
+    // supported_groups they are skipped, as tlslite-ng does (TLSfuzzer test-tls13-no-unknown-groups
+    // "long list of unknown (between 1 and 259)"): beside a usable group and its share the
+    // handshake goes on, and with no usable group it is handshake_failure.
+    let unknown: Vec<NamedGroup> = (0x0001..=0x0103u16)
+        .filter(|g| ![0x0017, 0x0018, 0x001d].contains(g))
+        .map(NamedGroup::from)
+        .collect();
+    let out = server_refusal_of(tls13_hello_with_groups_and_shares(
+        Some(&unknown),
+        Some(&[]),
+    ));
+    assert_eq!(
+        out,
+        build_alert(AlertLevel::Fatal, AlertDescription::HandshakeFailure, &[])
+    );
+
+    let mut with_p256 = unknown.clone();
+    with_p256.push(NamedGroup::secp256r1);
+    let provider = provider::default_provider();
+    let (_, mut server) = make_pair(KeyType::Rsa2048, &provider);
+    server
+        .read_tls(
+            &mut tls13_hello_with_groups_and_shares(
+                Some(&with_p256),
+                Some(&[p256_key_share_entry()]),
+            )
+            .as_slice(),
+        )
+        .unwrap();
+    server.process_new_packets().unwrap();
+    assert!(server.wants_write());
 }
 
 #[cfg(feature = "tls12")]
