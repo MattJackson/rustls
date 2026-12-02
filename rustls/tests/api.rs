@@ -10905,3 +10905,125 @@ fn server_still_answers_a_bad_client_certificate_verify_signature_with_decrypt_e
         );
     }
 }
+
+/// RFC 8446 4.2.7 `obsolete_RESERVED` NamedGroup code points (TLSfuzzer test-tls13-obsolete-curves).
+fn obsolete_tls13_groups() -> impl Iterator<Item = NamedGroup> {
+    (0x0001..=0x0016u16)
+        .chain(0x001a..=0x001c)
+        .chain(0xff01..=0xff02)
+        .map(NamedGroup::from)
+}
+
+#[test]
+fn server_refuses_a_tls13_hello_offering_an_obsolete_group_with_illegal_parameter() {
+    // RFC 8446 4.2.7: obsolete_RESERVED values "are used in previous versions of TLS and MUST NOT
+    // be offered or negotiated by TLS 1.3 implementations". A TLS 1.3 ClientHello listing one,
+    // alone or beside a usable group, in supported_groups or key_share, is refused with
+    // illegal_parameter (TLSfuzzer test-tls13-obsolete-curves without --relaxed; today a
+    // ServerHello, a HelloRetryRequest or handshake_failure).
+    for obsolete in obsolete_tls13_groups() {
+        let obsolete_share = key_share_entry(obsolete, &[4; 65]);
+        for (groups, shares) in [
+            // "{0} in supported_groups and key_share"
+            (vec![obsolete], vec![obsolete_share.clone()]),
+            // "{0} in supported_groups and empty key_share"
+            (vec![obsolete], vec![]),
+            // "{0} and secp256r1 in supported_groups and secp256r1 in key_share"
+            (
+                vec![obsolete, NamedGroup::secp256r1],
+                vec![p256_key_share_entry()],
+            ),
+            // "{0} and secp256r1 in supported_groups and key_share"
+            (
+                vec![obsolete, NamedGroup::secp256r1],
+                vec![obsolete_share.clone(), p256_key_share_entry()],
+            ),
+            // "secp256r1 and {0} in supported_groups and key_share"
+            (
+                vec![NamedGroup::secp256r1, obsolete],
+                vec![p256_key_share_entry(), obsolete_share.clone()],
+            ),
+            // "{0} in key_share, secp256r1 in supported_groups (inconsistent extensions)"
+            (vec![NamedGroup::secp256r1], vec![obsolete_share.clone()]),
+            // secp256r1 and {0} in supported_groups, {0} in key_share: no HelloRetryRequest
+            (
+                vec![NamedGroup::secp256r1, obsolete],
+                vec![obsolete_share.clone()],
+            ),
+        ] {
+            let out = server_refusal_of(tls13_hello_with_groups_and_shares(
+                Some(&groups),
+                Some(&shares),
+            ));
+            assert_eq!(
+                out,
+                build_alert(AlertLevel::Fatal, AlertDescription::IllegalParameter, &[]),
+                "{groups:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn server_takes_tls13_hellos_offering_only_current_groups() {
+    // The control: the groups TLSfuzzer test-tls13-obsolete-curves counts as valid, and an
+    // unknown (not obsolete) code point beside secp256r1, keep working.
+    for groups in [
+        vec![NamedGroup::secp256r1],
+        vec![NamedGroup::secp256r1, NamedGroup::secp384r1],
+        vec![NamedGroup::secp256r1, NamedGroup::secp521r1],
+        vec![NamedGroup::secp256r1, NamedGroup::X25519, NamedGroup::X448],
+        vec![NamedGroup::secp256r1, NamedGroup::from(0x0017u16 + 0x1000)],
+    ] {
+        let provider = provider::default_provider();
+        let (_, mut server) = make_pair(KeyType::Rsa2048, &provider);
+        server
+            .read_tls(
+                &mut tls13_hello_with_groups_and_shares(
+                    Some(&groups),
+                    Some(&[p256_key_share_entry()]),
+                )
+                .as_slice(),
+            )
+            .unwrap();
+        server.process_new_packets().unwrap();
+        assert!(server.wants_write(), "{groups:?}");
+    }
+}
+
+#[cfg(feature = "tls12")]
+#[test]
+fn server_takes_a_tls12_hello_listing_an_obsolete_group() {
+    // RFC 8446 4.2.7 binds TLS 1.3 only: a TLS 1.2 hello may still list secp224r1 (0x0015)
+    // and sect571r1 (0x000e) beside secp256r1.
+    let provider = provider::default_provider();
+    let (_, mut server) = make_pair(KeyType::Rsa2048, &provider);
+    let mut groups = Vec::new();
+    for group in [0x0015u16, 0x000e, 0x0017] {
+        groups.extend_from_slice(&group.to_be_bytes());
+    }
+    server
+        .read_tls(
+            &mut encoding::message_framing(
+                ContentType::Handshake,
+                ProtocolVersion::TLSv1_2,
+                encoding::client_hello(
+                    ProtocolVersion::TLSv1_2,
+                    &[0u8; 32],
+                    &[0],
+                    vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
+                    vec![
+                        encoding::Extension {
+                            typ: ExtensionType::EllipticCurves,
+                            body: encoding::len_u16(groups),
+                        },
+                        encoding::Extension::new_sig_algs(),
+                    ],
+                ),
+            )
+            .as_slice(),
+        )
+        .unwrap();
+    server.process_new_packets().unwrap();
+    assert!(server.wants_write());
+}
