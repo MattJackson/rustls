@@ -1334,6 +1334,14 @@ pub(crate) trait State<Data>: Send + Sync {
 
     fn handle_decrypt_error(&self) {}
 
+    /// The handshake message types this state accepts, when it knows them before decoding one.
+    ///
+    /// A message of another type that does not decode is answered with unexpected_message rather
+    /// than decode_error. `None` (the default) leaves every decode failure a decode_error.
+    fn expected_handshake_types(&self) -> Option<&'static [HandshakeType]> {
+        None
+    }
+
     fn into_external_state(self: Box<Self>) -> Result<Box<dyn KernelState + 'static>, Error> {
         Err(Error::HandshakeNotComplete)
     }

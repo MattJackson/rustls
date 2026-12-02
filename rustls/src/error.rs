@@ -325,6 +325,10 @@ pub enum PeerMisbehaved {
     /// The ClientHello after a HelloRetryRequest reordered, added or dropped extensions beyond
     /// what RFC 8446 section 4.1.2 allows.
     ExtensionsChangedOnRetry,
+    /// A ChangeCipherSpec whose payload is not the single byte 1 (RFC 5246 section 7.1).
+    MalformedChangeCipherSpec,
+    /// An Alert record with no alert in it (RFC 8446 section 5.1).
+    EmptyAlert,
 }
 
 impl From<PeerMisbehaved> for Error {

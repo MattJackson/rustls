@@ -8,12 +8,13 @@ use std::io;
 use kernel::KernelConnection;
 
 use crate::common_state::{CommonState, Context, DEFAULT_BUFFER_LIMIT, IoState, State};
-use crate::enums::{AlertDescription, ContentType, ProtocolVersion};
+use crate::enums::{AlertDescription, ContentType, HandshakeType, ProtocolVersion};
 use crate::error::{Error, PeerMisbehaved};
 use crate::log::trace;
 use crate::msgs::deframer::DeframerIter;
 use crate::msgs::deframer::buffers::{BufferProgress, DeframerVecBuffer, Delocator, Locator};
 use crate::msgs::deframer::handshake::HandshakeDeframer;
+use crate::msgs::fragmenter::MAX_FRAGMENT_LEN;
 use crate::msgs::handshake::Random;
 use crate::msgs::message::{InboundPlainMessage, Message, MessagePayload};
 use crate::record_layer::Decrypted;
@@ -1201,6 +1202,20 @@ impl<Data> ConnectionCore<Data> {
                     break (message.into_plain_message(), iter.bytes_consumed());
                 }
 
+                // "The length [of TLSCiphertext.encrypted_record] MUST NOT exceed 2^14 + 256 bytes. An
+                // endpoint that receives a record that exceeds this length MUST terminate the
+                // connection with a record_overflow alert" (RFC 8446 section 5.2). This is decided
+                // on the length alone, before decryption, so the answer never depends on the tag.
+                if version_is_tls13
+                    && message.payload.len() > MAX_TLS13_CIPHERTEXT_LEN
+                    && self
+                        .common_state
+                        .record_layer
+                        .is_decrypting()
+                {
+                    return Err(self.handle_deframe_error(Error::PeerSentOversizedRecord, state));
+                }
+
                 let message = match self
                     .common_state
                     .record_layer
@@ -1375,10 +1390,54 @@ impl<Data> ConnectionCore<Data> {
             return Ok(state);
         }
 
+        // "The message consists of a single byte of value 1" (RFC 5246 section 7.1). Any other
+        // ChangeCipherSpec is not one that failed to decode but a message out of place, as RFC 8446
+        // section 5 says of TLS 1.3.
+        if msg.typ == ContentType::ChangeCipherSpec && !msg.is_valid_ccs() {
+            return Err(self.common_state.send_fatal_alert(
+                AlertDescription::UnexpectedMessage,
+                PeerMisbehaved::MalformedChangeCipherSpec,
+            ));
+        }
+
+        // An Alert record with no alert in it is a zero-length fragment, which RFC 8446 section 5.1
+        // allows only for application data: unexpected_message, not decode_error.
+        if msg.typ == ContentType::Alert && msg.payload.is_empty() {
+            return Err(self.common_state.send_fatal_alert(
+                AlertDescription::UnexpectedMessage,
+                PeerMisbehaved::EmptyAlert,
+            ));
+        }
+
+        let handshake_type = match msg.typ {
+            ContentType::Handshake => msg
+                .payload
+                .first()
+                .map(|typ| HandshakeType::from(*typ)),
+            _ => None,
+        };
+
         // Now we can fully parse the message payload.
         let msg = match Message::try_from(msg) {
             Ok(msg) => msg,
             Err(err) => {
+                // A handshake message of a type the state does not expect is unexpected_message
+                // whether or not its body decodes as that type (RFC 8446 section 6.2, RFC 5246
+                // section 7.2.2); only a message of an expected type that fails to decode is a
+                // decode_error.
+                if let (Some(got_type), Some(expect_types)) =
+                    (handshake_type, state.expected_handshake_types())
+                {
+                    if !expect_types.contains(&got_type) {
+                        return Err(self.common_state.send_fatal_alert(
+                            AlertDescription::UnexpectedMessage,
+                            Error::InappropriateHandshakeMessage {
+                                expect_types: expect_types.to_vec(),
+                                got_type,
+                            },
+                        ));
+                    }
+                }
                 return Err(self
                     .common_state
                     .send_fatal_alert(AlertDescription::from(err), err));
@@ -1528,3 +1587,7 @@ impl InboundUnborrowedMessage {
 /// cf. BoringSSL's `kMaxEmptyRecords`
 /// <https://github.com/google/boringssl/blob/dec5989b793c56ad4dd32173bd2d8595ca78b398/ssl/tls_record.cc#L124-L128>
 const ALLOWED_CONSECUTIVE_EMPTY_FRAGMENTS_MAX: u8 = 32;
+
+/// The largest TLSCiphertext.encrypted_record a TLS 1.3 peer may send: 2^14 bytes of plaintext
+/// plus 256 bytes of content type, padding and AEAD expansion (RFC 8446 section 5.2).
+const MAX_TLS13_CIPHERTEXT_LEN: usize = MAX_FRAGMENT_LEN + 256;

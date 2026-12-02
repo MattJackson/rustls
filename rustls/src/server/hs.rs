@@ -771,6 +771,12 @@ impl State<ServerConnectionData> for ExpectClientHello {
         self.with_certified_key(sig_schemes, client_hello, &m, cx)
     }
 
+    fn expected_handshake_types(&self) -> Option<&'static [HandshakeType]> {
+        // A server's first handshake message, and the one after a HelloRetryRequest, is a
+        // ClientHello (RFC 8446 section 4.1.2, RFC 5246 section 7.4.1.2).
+        Some(&[HandshakeType::ClientHello])
+    }
+
     fn into_owned(self: Box<Self>) -> NextState<'static> {
         self
     }
