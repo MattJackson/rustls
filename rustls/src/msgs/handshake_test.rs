@@ -126,6 +126,24 @@ fn refuses_client_exts_with_unparsed_bytes() {
 }
 
 #[test]
+fn ignores_ech_exts_whose_bodies_decode_with_unparsed_bytes() {
+    // RFC 8446 4.2: a server implements no ECH, so it MUST ignore these extensions whatever their
+    // bodies, also a body whose prefix happens to decode (tlsfuzzer's random-payload ids 64536..65535).
+    // encrypted_client_hello: inner, then a stray byte; ech_outer_extensions: [0x000a], then a
+    // stray byte.
+    let bytes = [
+        0x00u8, 0x0e, 0xfe, 0x0d, 0x00, 0x02, 0x01, 0xaa, 0xfd, 0x00, 0x00, 0x04, 0x02, 0x00, 0x0a,
+        0xbb,
+    ];
+    let exts = ClientExtensions::read_bytes(&bytes).unwrap();
+    assert!(exts.encrypted_client_hello.is_none());
+    assert!(
+        exts.encrypted_client_hello_outer
+            .is_none()
+    );
+}
+
+#[test]
 fn refuses_server_ext_with_unparsed_bytes() {
     let bytes = [0x00u8, 0x08, 0x00, 0x0b, 0x00, 0x04, 0x02, 0xf8, 0x01, 0x02];
     assert_eq!(
