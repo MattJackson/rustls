@@ -144,6 +144,34 @@ fn ignores_ech_exts_whose_bodies_decode_with_unparsed_bytes() {
 }
 
 #[test]
+fn decodes_a_well_formed_ech_ext_and_refuses_a_repeated_one_in_either_order() {
+    let inner = [0xfe, 0x0d, 0x00, 0x01, 0x01];
+    let stray = [0xfe, 0x0d, 0x00, 0x02, 0x01, 0xaa];
+    let exts = |parts: &[&[u8]]| {
+        let body = parts.concat();
+        let mut bytes = u16::try_from(body.len())
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        bytes.extend(body);
+        bytes
+    };
+    let ok = exts(&[&inner[..]]);
+    assert!(matches!(
+        ClientExtensions::read_bytes(&ok)
+            .unwrap()
+            .encrypted_client_hello,
+        Some(EncryptedClientHello::Inner)
+    ));
+    for parts in [[&inner[..], &stray[..]], [&stray[..], &inner[..]]] {
+        assert_eq!(
+            ClientExtensions::read_bytes(&exts(&parts)).unwrap_err(),
+            InvalidMessage::DuplicateExtension(0xfe0d)
+        );
+    }
+}
+
+#[test]
 fn refuses_server_ext_with_unparsed_bytes() {
     let bytes = [0x00u8, 0x08, 0x00, 0x0b, 0x00, 0x04, 0x02, 0xf8, 0x01, 0x02];
     assert_eq!(

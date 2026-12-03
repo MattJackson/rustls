@@ -1147,19 +1147,27 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
             let typ = ExtensionType::read(&mut sub)?;
             let len = usize::from(u16::read(&mut sub)?);
             let mut body = sub.sub(len)?;
+            // A rustls server implements no Encrypted Client Hello, so these extensions are
+            // unrecognized to it and "MUST [be ignored]" (RFC 8446 section 4.2), whatever
+            // their bodies; ClientExtensions is only ever decoded by a server.
+            let ech = matches!(
+                typ,
+                ExtensionType::EncryptedClientHello
+                    | ExtensionType::EncryptedClientHelloOuterExtensions
+            );
             let handled = match out.read_extension_body(typ, &mut body) {
+                // A body whose prefix decodes but leaves bytes over is no well-formed body
+                // either: ignored the same way, and its partial decode is dropped.
+                Ok(true) if ech && body.any_left() => {
+                    match typ {
+                        ExtensionType::EncryptedClientHello => out.encrypted_client_hello = None,
+                        _ => out.encrypted_client_hello_outer = None,
+                    }
+                    body.rest();
+                    false
+                }
                 Ok(handled) => handled,
-                // A rustls server implements no Encrypted Client Hello, so these extensions are
-                // unrecognized to it and "MUST [be ignored]" (RFC 8446 section 4.2), whatever
-                // their bodies; ClientExtensions is only ever decoded by a server.
-                Err(error)
-                    if !matches!(error, InvalidMessage::DuplicateExtension(_))
-                        && matches!(
-                            typ,
-                            ExtensionType::EncryptedClientHello
-                                | ExtensionType::EncryptedClientHelloOuterExtensions
-                        ) =>
-                {
+                Err(error) if ech && !matches!(error, InvalidMessage::DuplicateExtension(_)) => {
                     body.rest();
                     false
                 }
@@ -1168,6 +1176,11 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
             match handled {
                 true => body.expect_empty("ClientExtensions")?,
                 false => checker.check(typ)?,
+            }
+            // An ignored ECH extension is counted by the duplicate checker, so a decoded one
+            // is too: either order of a repeated type stays illegal.
+            if handled && ech {
+                checker.check(typ)?;
             }
 
             // PreSharedKey offer must come last
